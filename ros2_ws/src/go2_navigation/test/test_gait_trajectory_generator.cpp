@@ -50,6 +50,7 @@ TEST(GaitCandidates, RejectsCreepingArcsBeforeSimulationWithoutRemovingRealTurns
   bool minimum_arc_left = false, minimum_arc_right = false;
   bool boundary_left = false, boundary_right = false;
   bool tight_turn_left = false, tight_turn_right = false;
+  bool gentle_left = false, gentle_right = false;
   while (gait->hasMoreTwists()) {
     const auto v = gait->nextTwist();
     ++count;
@@ -63,13 +64,16 @@ TEST(GaitCandidates, RejectsCreepingArcsBeforeSimulationWithoutRemovingRealTurns
     minimum_arc_right |= std::abs(v.x-.22)<1.e-5 && v.theta<-.1 && v.theta>-.65;
     tight_turn_left |= std::abs(v.x)<1.e-5 && v.theta>=.55 && v.theta<.56;
     tight_turn_right |= std::abs(v.x)<1.e-5 && v.theta<=-.55 && v.theta>-.56;
+    gentle_left |= std::abs(v.x-.24)<1.e-5 && std::abs(v.theta-.04)<1.e-5;
+    gentle_right |= std::abs(v.x-.24)<1.e-5 && std::abs(v.theta+.04)<1.e-5;
   }
   EXPECT_TRUE(left); EXPECT_TRUE(right); EXPECT_TRUE(forward);
   EXPECT_TRUE(minimum_arc_left); EXPECT_TRUE(minimum_arc_right);
   EXPECT_TRUE(boundary_left); EXPECT_TRUE(boundary_right);
   EXPECT_TRUE(tight_turn_left); EXPECT_TRUE(tight_turn_right);
+  EXPECT_TRUE(gentle_left); EXPECT_TRUE(gentle_right);
   // Boundary samples add bounded work; the old test assumed pruning only.
-  EXPECT_GT(count, 0); EXPECT_LE(count, baseline + 3 * 11 + 6);
+  EXPECT_GT(count, 0); EXPECT_LE(count, baseline + 3 * 15 + 6);
   std::cout << "Gait candidates " << count << " versus " << baseline << std::endl;
   gait->setSpeedLimit(.23, false);
   gait->startNewIteration(stopped);
@@ -80,4 +84,26 @@ TEST(GaitCandidates, RejectsCreepingArcsBeforeSimulationWithoutRemovingRealTurns
     limited_forward |= std::abs(v.x-.22)<1.e-5;
   }
   EXPECT_TRUE(limited_forward);
+  gait->setSpeedLimit(0., false);  // Nav2's explicit NO_SPEED_LIMIT reset.
+  nav_2d_msgs::msg::Twist2D measured;
+  measured.x = .373; measured.theta = -.073;
+  gait->startNewIteration(measured);
+  bool retained = false, gentler = false;
+  bool accelerate_same_radius = false, decelerate_same_radius = false;
+  int moving_count = 0;
+  while (gait->hasMoreTwists()) {
+    const auto v = gait->nextTwist();
+    ++moving_count;
+    EXPECT_TRUE(v.x < 1.e-5 || v.x >= .22-1.e-5);
+    EXPECT_LE(v.x, .65+1.e-5);
+    EXPECT_LE(std::abs(v.theta), 1.+1.e-5);
+    retained |= std::abs(v.x-measured.x)<1.e-5 && std::abs(v.theta-measured.theta)<1.e-5;
+    gentler |= std::abs(v.x-measured.x)<1.e-5 && std::abs(v.theta-(measured.theta+.04))<1.e-5;
+    const bool same_radius = v.x > 0. && std::abs(v.theta/v.x-measured.theta/measured.x)<1.e-5;
+    accelerate_same_radius |= same_radius && std::abs(v.x-(measured.x+.04))<1.e-5;
+    decelerate_same_radius |= same_radius && std::abs(v.x-(measured.x-.04))<1.e-5;
+  }
+  EXPECT_TRUE(retained); EXPECT_TRUE(gentler);
+  EXPECT_TRUE(accelerate_same_radius); EXPECT_TRUE(decelerate_same_radius);
+  EXPECT_LE(moving_count, baseline + 3*15 + 15 + 6);
 }

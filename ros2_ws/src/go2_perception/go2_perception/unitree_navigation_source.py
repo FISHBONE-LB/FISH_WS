@@ -2,21 +2,24 @@
 """Publish the navigation front-end streams from factory Unitree LiDAR and odometry."""
 
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import time
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py.point_cloud2 import create_cloud
 from std_msgs.msg import Bool, Header, String
+from unitree_go.msg import SportModeState
 
 from .unitree_cloud import ROTATION, TRANSLATION, decode_cloud, factory_transform_error
 
@@ -38,6 +41,67 @@ def rotate(quaternions, vectors):
     xyz = quaternions[..., :3]
     uv = 2.0 * np.cross(xyz, vectors)
     return vectors + quaternions[..., 3:] * uv + np.cross(xyz, uv)
+
+
+def yaw_of(rotation):
+    x, y, z, w = rotation
+    return math.atan2(2 * (w*z + x*y), 1 - 2 * (y*y + z*z))
+
+
+class StationaryRegistration:
+    """Constrain reference XY and yaw only during independently confirmed stops."""
+
+    def __init__(self):
+        self.settled_since = None
+        self.anchor = None
+        self.history = deque()
+        self.yaw_offset = 0.
+        self.xy_offset = np.zeros(2)
+
+    @staticmethod
+    def turn_xy(xy, angle):
+        c, s = math.cos(angle), math.sin(angle)
+        x, y = xy
+        return np.array([c*x - s*y, s*x + c*y])
+
+    def update(self, stamp, position, orientation, confirmed_still):
+        yaw = yaw_of(orientation)
+        if self.history:
+            previous_stamp, previous_xy, previous_yaw = self.history[-1]
+            gap = (stamp - previous_stamp) / NANOSECONDS
+            # Keep discontinuities visible to the scan deskew validator.
+            if (not 0. < gap <= .05 or np.linalg.norm(position[:2] - previous_xy) > .012 or
+                    abs(math.remainder(yaw - previous_yaw, math.tau)) > .025):
+                self.history.clear()
+                confirmed_still = False
+        while self.history and stamp - self.history[0][0] > 250_000_000:
+            self.history.popleft()
+        if self.history:
+            _, past_xy, past_yaw = self.history[0]
+            if (np.linalg.norm(position[:2] - past_xy) > .025 or
+                    abs(math.remainder(yaw - past_yaw, math.tau)) > .055):
+                confirmed_still = False
+        self.history.append((stamp, position[:2], yaw))
+
+        corrected_xy = self.turn_xy(position[:2], self.yaw_offset) + self.xy_offset
+        if not confirmed_still:
+            self.settled_since = self.anchor = None
+        else:
+            if self.settled_since is None:
+                self.settled_since = stamp
+            if self.anchor is None and stamp - self.settled_since >= 450_000_000:
+                self.anchor = (corrected_xy, yaw + self.yaw_offset)
+            if self.anchor is not None:
+                corrected_xy, anchored_yaw = self.anchor
+                self.yaw_offset = math.remainder(anchored_yaw - yaw, math.tau)
+                self.xy_offset = corrected_xy - self.turn_xy(position[:2], self.yaw_offset)
+
+        # Preserve current roll, pitch and height. Keeping the last alignment
+        # on release lets movement resume in the same odometry frame.
+        c, s = math.cos(self.yaw_offset / 2), math.sin(self.yaw_offset / 2)
+        x, y, z, w = orientation
+        return (np.r_[corrected_xy, position[2]],
+                np.array([c*x - s*y, s*x + c*y, c*z + s*w, c*w - s*z]))
 
 
 def interpolate_poses(stamps, positions, orientations, query):
@@ -91,10 +155,16 @@ def point_offsets(keys, minimum_points=0):
 
 def near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotation):
     """Native returns within range of a near-body crossing, at one sensor origin."""
+    # This optional single-origin evidence cannot be used while walking.
+    # Reject a moving scan using two poses before deskewing every near ray.
+    positions, rotations = interpolate_poses(*odom, np.array([start, end]))
+    origins = positions + rotate(rotations, TRANSLATION)
+    if np.any(np.linalg.norm(origins-sensor_position, axis=1) > .005):
+        return None
     points, keys = raw
     aligned = points @ ROTATION.T
     horizontal_range = np.linalg.norm(aligned[:, :2], axis=1)
-    valid = np.isfinite(aligned).all(axis=1) & (horizontal_range > .01) & (horizontal_range <= 2.)
+    valid = np.isfinite(aligned).all(axis=1) & (horizontal_range > .01) & (horizontal_range <= 5.5)
     query = stamp + point_offsets(keys[valid])
     covered = (query >= start) & (query <= end)
     if not np.any(covered):
@@ -107,6 +177,40 @@ def near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotat
     if np.any(np.linalg.norm(origins - sensor_position, axis=1) > .005):
         return None
     return rotate(end_rotation * [-1, -1, -1, 1], rotate(rotations, xyz) + origins - sensor_position)
+
+
+class ScanPending(Exception):
+    def __init__(self, geometry):
+        self.geometry = geometry
+
+
+def prepare_native_scan(stamp, pair, poses, planar):
+    """CPU work on an immutable snapshot; never reads clocks or publishes ROS."""
+    raw = pair.get('raw_geometry')
+    if 'geometry' not in pair:
+        raw = decode_cloud(pair['raw'])
+        points, offsets = scan_geometry(raw, decode_cloud(pair['body']))
+        query = stamp + offsets
+        geometry = (points, query, int(query.min()), int(query.max()))
+    else:
+        geometry = pair['geometry']
+    points, query, start, end = geometry
+    if end > poses[-1][0]:
+        raise ScanPending((raw, geometry))
+    if start < poses[0][0]:
+        raise ValueError('native odometry does not cover scan start')
+    odom = tuple(map(np.asarray, zip(*poses)))
+    positions, rotations = interpolate_poses(*odom, query)
+    rays = None
+    if not planar:
+        end_index = int(query.argmax())
+        end_rotation = rotations[end_index]
+        sensor_position = rotate(end_rotation, TRANSLATION) + positions[end_index]
+        try:
+            rays = near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotation)
+        except ValueError:
+            pass  # Optional clearance must not invalidate a validated navigation scan.
+    return end, query, points, positions, rotations, rays
 
 
 class UnitreeNavigationSource(Node):
@@ -129,8 +233,15 @@ class UnitreeNavigationSource(Node):
         self.rejected_frames = 0
         self.last_rejection = ''
         self.last_valid = None
+        self.scan_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-deskew')
+        self.pending_scan = None
+        self.processing_ms = 0.
         self.world_frame = self.declare_parameter('world_frame', 'odom_lio').value
         self.planar_frame = self.declare_parameter('planar_frame', '').value
+        self.registration = StationaryRegistration()
+        self.body_report_stamp = None
+        self.body_still = False
+        self.last_nonzero_command = None
         qos = QoSProfile(depth=2)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.valid_pub = self.create_publisher(Bool, '/unitree/navigation_source/valid', latched)
@@ -142,15 +253,35 @@ class UnitreeNavigationSource(Node):
             self.world_pub = self.create_publisher(PointCloud2, '/cloud_registered', qos)
             self.sensor_pub = self.create_publisher(PointCloud2, '/cloud_registered_body', qos)
             self.rays_pub = self.create_publisher(PointCloud2, '/unitree/near_clearance_rays', qos)
-        self.create_subscription(Odometry, '/utlidar/robot_odom', self.on_pose, qos_profile_sensor_data)
+            motion_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            self.create_subscription(SportModeState, '/lf/sportmodestate', self.on_body_motion, motion_qos)
+            self.create_subscription(Twist, '/cmd_vel_guarded', self.on_command, motion_qos)
+        odom_qos = QoSProfile(depth=64, reliability=ReliabilityPolicy.BEST_EFFORT)
+        cloud_qos = QoSProfile(depth=2, reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(Odometry, '/utlidar/robot_odom', self.on_pose, odom_qos)
         self.create_subscription(PointCloud2, '/utlidar/cloud',
-                                 lambda msg: self.on_cloud(msg, 'raw'), qos_profile_sensor_data)
+                                 lambda msg: self.on_cloud(msg, 'raw'), cloud_qos)
         self.create_subscription(PointCloud2, '/utlidar/cloud_base',
-                                 lambda msg: self.on_cloud(msg, 'body'), qos_profile_sensor_data)
+                                 lambda msg: self.on_cloud(msg, 'body'), cloud_qos)
         self.steady_clock = Clock(clock_type=ClockType.STEADY_TIME)
         self.create_timer(.05, self.publish_health, clock=self.steady_clock)
         self.create_timer(.5, self.publish_status, clock=self.steady_clock)
+        self.create_timer(.01, self.publish_scan, clock=self.steady_clock)
         self.publish_health()
+
+    def on_body_motion(self, message):
+        vx, vy = message.velocity[:2]
+        wz = message.yaw_speed
+        gyro = message.imu_state.gyroscope
+        self.body_report_stamp = time.monotonic_ns()
+        self.body_still = (all(math.isfinite(v) for v in (vx, vy, wz, *gyro)) and
+                           math.hypot(vx, vy) < .018 and abs(wz) < .025 and
+                           math.hypot(*gyro) < .045)
+
+    def on_command(self, message):
+        if (math.hypot(message.linear.x, message.linear.y) > .01 or
+                abs(message.angular.z) > .025):
+            self.last_nonzero_command = time.monotonic_ns()
 
     def on_pose(self, message):
         if self.clock_fault:
@@ -203,7 +334,14 @@ class UnitreeNavigationSource(Node):
                 self.clock_offset += correction
                 self.last_clock_update = steady_now
                 self.clock_offsets.clear()
-        self.poses.append((stamp, position, orientation / norm))
+        orientation /= norm
+        if not self.planar_frame:
+            stationary = (self.body_still and self.body_report_stamp is not None and
+                          steady_now - self.body_report_stamp <= 200_000_000 and
+                          (self.last_nonzero_command is None or
+                           steady_now - self.last_nonzero_command > 400_000_000))
+            position, orientation = self.registration.update(stamp, position, orientation, stationary)
+        self.poses.append((stamp, position, orientation))
         self.publish_scan()
 
     def observe_epoch_error(self, reason):
@@ -242,6 +380,9 @@ class UnitreeNavigationSource(Node):
             'published_frames': self.published_frames,
             'rejected_frames': self.rejected_frames,
             'last_rejection': self.last_rejection,
+            'processing_ms': round(self.processing_ms, 1),
+            'processing_pending': self.pending_scan is not None,
+            'stationary_registration': self.registration.anchor is not None,
         })))
 
     def on_cloud(self, message, kind):
@@ -258,47 +399,53 @@ class UnitreeNavigationSource(Node):
         self.publish_scan()
 
     def publish_scan(self):
-        if self.clock_offset is None or len(self.poses) < 2:
+        if self.clock_fault or self.clock_offset is None or len(self.poses) < 2:
             return
+        if self.pending_scan is not None:
+            stamp, started, future = self.pending_scan
+            if not future.done():
+                return
+            self.pending_scan = None
+            self.processing_ms = (time.monotonic()-started)*1000.
+            try:
+                result = future.result()
+                # Keep the actual acquisition time. A late worker result is
+                # still rejected by publish_geometry's original freshness guard.
+                if stamp > self.last_scan:
+                    self.publish_geometry(stamp, *result)
+                for old in tuple(self.scans):
+                    if old <= stamp:
+                        del self.scans[old]
+            except ScanPending as pending:
+                if stamp in self.scans:
+                    raw, geometry = pending.geometry
+                    self.scans[stamp].update(raw_geometry=raw, geometry=geometry)
+            except (ValueError, TypeError, BufferError) as error:
+                self.rejected_frames += 1
+                self.last_rejection = str(error)
+                self.scans.pop(stamp, None)
+                self.get_logger().warning(
+                    'Unitree scan dropped: %s (worker %.1f ms)' % (error, self.processing_ms),
+                    throttle_duration_sec=2)
         now = time.monotonic_ns()
-        for stamp, pair in list(self.scans.items()):
+        for stamp in sorted(self.scans, reverse=True):
+            pair = self.scans[stamp]
             if stamp <= self.last_scan or now - stamp - self.clock_offset > 230_000_000:
                 del self.scans[stamp]
                 continue
             if 'raw' not in pair or 'body' not in pair:
                 continue
-            try:
-                if 'geometry' not in pair:
-                    pair['raw_geometry'] = decode_cloud(pair['raw'])
-                    pair['geometry'] = scan_geometry(pair['raw_geometry'], decode_cloud(pair['body']))
-                points, offsets = pair['geometry']
-                query = stamp + offsets
-                end = int(query.max())
-                if end > self.poses[-1][0]:
-                    continue
-                if query.min() < self.poses[0][0]:
-                    raise ValueError('native odometry does not cover scan start')
-                stamps, positions, orientations = map(np.asarray, zip(*self.poses))
-                odom = (stamps, positions, orientations)
-                positions, rotations = interpolate_poses(*odom, query)
-                rays = None
-                if not self.planar_frame:
-                    end_index = int(query.argmax())
-                    end_rotation = rotations[end_index]
-                    sensor_position = rotate(end_rotation, TRANSLATION) + positions[end_index]
-                    try:
-                        rays = near_clearance_rays(pair['raw_geometry'], stamp, query.min(),
-                                                   end, odom, sensor_position, end_rotation)
-                    except ValueError:
-                        # Preserve the validated navigation frame if only the
-                        # optional raw clearing returns cannot be registered.
-                        pass
-                self.publish_geometry(stamp, end, query, points, positions, rotations, rays)
-            except (ValueError, TypeError, BufferError) as error:
-                self.rejected_frames += 1
-                self.last_rejection = str(error)
-                self.get_logger().warning(f'Unitree scan dropped: {error}', throttle_duration_sec=2)
-            del self.scans[stamp]
+            if 'geometry' in pair and pair['geometry'][3] > self.poses[-1][0]:
+                continue
+            # Exactly one job, with latest-only inputs. Native pose callbacks
+            # keep running while NumPy validates and deskews the cloud.
+            self.pending_scan = (stamp, time.monotonic(), self.scan_worker.submit(
+                prepare_native_scan, stamp, dict(pair), tuple(self.poses), bool(self.planar_frame)))
+            return
+
+    def destroy_node(self):
+        self.scan_worker.shutdown(wait=True, cancel_futures=True)
+        return super().destroy_node()
 
     def publish_geometry(self, stamp, end, query, points, positions, rotations, rays=None):
         end_index = int(query.argmax())

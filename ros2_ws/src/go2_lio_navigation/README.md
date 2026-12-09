@@ -87,6 +87,130 @@ source install/setup.bash
 DWB is the lower-load default controller. Use the wrapper so CycloneDDS is
 bound to the correct Go2 network interface:
 
+Nav2 now starts as standalone servers by default. The optional composed
+container reproducibly crashed during Humble lifecycle teardown; use
+`nav2_use_composition:=true` only when testing that container. Discovery allows
+up to 64 participant indices for the full standalone stack and the UI.
+
+While stationary, the active reference keyframe is refreshed every 0.5 s from
+the latest 0.6 s of validated, pose-aligned scans. This replaces the active
+observation without growing the optimizer graph. Older keyframes retain their
+loop corrections and measured clearing. The driving display processes up to
+15 fresh scans per second and replaces one bounded 0.25 s voxel snapshot;
+source loss clears that display after 0.4 s. Display accumulation never supplies
+navigation clearance or changes sensor timestamps. Native supplemental ray
+evidence now reaches 5.5 m; it still requires a stable acquisition origin, and
+fast clearing of confirmed moving history out to 2.5 m requires distinct real
+3-D crossings and no occupied return. Blind history is retained.
+
+Restart the UI and navigation after updating these modules; an existing
+Python process keeps its already imported callbacks and timers.
+
+Operator views hide the loop-corrected travel history and retain only one
+current robot marker and the latest `/plan`, alongside the reference map and
+live LiDAR snapshot. SLAM keyframes and corrected poses remain available to
+mapping and saved maps; hiding the display does not discard that geometry.
+
+In LIO mode the global planner first checks a straight route against the live
+grid, including its endpoints and diagonal corner cells. Only fully known,
+low-cost space can use this shortcut; obstacles, unknown space and inflated
+bands retain the normal Smac search. Route hysteresis now caches the actual
+clearance-smoothed output, so a same-goal replan can retain the route that the
+controller has been tracking. Walking candidates include a bounded local
+speed/curvature neighbourhood to bridge the coarse velocity grid. Collision,
+braking, minimum gait and sensor-freshness checks remain mandatory.
+
+Driving voxels use 8 cm boxes within 3 m, 16 cm historical boxes from 3 to
+8 m, and 32 cm historical boxes farther away. Live snapshots retain 8 cm
+boxes. The three disjoint reference levels share the existing 16,000-point
+budget; live snapshots retain their 6,000-point budget. Rendering size
+does not change navigation-grid resolution. Smaller *sampling* voxels can
+increase point count and computation even when box size alone does not.
+Ground classifications from the matching acquisition-time fitted plane stay
+attached to their selected keyframe endpoints, including through voxelization,
+loop correction and clearing. They prevent overlapping historic floor bands
+from being recoloured as low obstacles. Unsupported height is neutral rather
+than a height guessed from the lowest part of the whole map. Nearby confirmed
+floor can merge a duplicate band up to 8 cm; real >=10 cm returns remain.
+Changed reference tiles share one contextual floor fit instead of repeating
+the same fit independently for every overlapping tile halo.
+
+Broad conflicting acquisition-classified ground bands now receive a bounded
+reference-only height correction (at most 16 cm). Correction requires multiple
+overlapping XY columns spread in two dimensions, a supported local floor fit,
+and agreement with an observed low return in the same column. Single-level
+steps, narrow step edges, unsupported space and non-ground endpoints retain
+their XYZ. This does not change odometry, pose-graph factors, native obstacle
+scans or safety memory. A plane arriving late can classify its exact original
+selected endpoints for up to two seconds, including frozen keyframes; absent
+planes expire without acquisition-time labels while retaining their geometry.
+
+Go2 launch also enables `reference_self_filter` for dense historical inputs.
+It uses the same acquisition-body XY boundary as the obstacle projector
+(`self_filter_front_x=0.3321600512` for the native L1 mount, 0.19 for HAP),
+while retaining matching ground/below-ground returns. Exterior front/side
+obstacles are retained. Applying this before keyframe transformation prevents
+body-contained returns from accumulating as yellow trails during turns.
+Unknown mounting transforms retain geometry. This is not a current-position
+world-map eraser and supplies no free-space evidence to obstacle memory.
+Direct generic mapper use leaves this robot-specific filter disabled.
+
+The shared Go2 configuration enables `reference_structure_confirmation`.
+Non-ground endpoints observed within 1 m of the acquisition body centre enter
+the static reference only after an observation of the same 8 cm world voxel
+from body positions separated by at least 20 cm in a horizontal axis, or a
+view from beyond 1 m. Actual acquisition origins follow their selected dense
+endpoints through keyframe refresh, correction and confirmed clearing. The
+offset sensor's arc during an in-place body turn does not count as body
+translation. Measured ground is immediate; unknown origin provenance retains
+geometry. This defers genuine single-view near structures as well as possible
+body-relative returns, so live sensing remains necessary. It does not remove
+live obstacles or alter Nav2 sensing, memory, clearance or speed limits.
+Confirmation is disabled for direct generic mapper use. Updated code/config
+requires a mapper restart; no running navigation process is hot-reloaded.
+
+Annotated reference-map inputs now fit local height models using only
+acquisition-confirmed ground seeds. A locally lowest visible tabletop, box top
+or wall fragment cannot bootstrap a new green floor. Unsupported height and
+deep negative residuals stay neutral at their original XYZ. Unlabelled points
+can share a ground model only with nearby spatially distributed measured-floor
+support; this reference classification supplies no new free-ray evidence.
+Voxel selection prefers an actual labelled floor endpoint over an earlier
+unclassified endpoint in the same 5 cm voxel. The selected endpoint and its
+metadata remain paired; a 10 cm raised return stays in its separate voxel.
+
+Reference tile reconstruction runs on one background worker. There is at most
+one in-flight immutable snapshot; new inputs stay in the ROS thread and the
+next job takes the latest revision. Completed geometry revisions drive raster
+cache invalidation, so an in-flight update cannot permanently hide its result.
+Dense body input queues retain 30 samples and matching validated pose/ground
+queues retain 64 samples; all original timestamp/freshness checks still apply.
+Signal-driven shutdown drains the non-ROS worker before destroying the node.
+
+The navigation display presents measured historical ground on one median
+floor datum. Known structure keeps its measured height above that datum;
+unknown points remain unknown. This is a visual simplification: metric map
+storage, exports and navigation collision geometry retain actual elevations.
+Historical and live displays clip known returns above 2 m relative to ground.
+Unknown historical heights use the measured datum for clipping only when a
+floor is available. Restart both the UI and navigation to reload this display
+code and the controller configuration.
+
+The common LIO cruise preference is 0.75 m/s within the existing 0.80 m/s
+maximum. Passing targets 0.65 m/s when clearance permits. Recovery spins are
+capped at 1.0 rad/s; heading turns keep their 1.4 rad/s maximum. Pure-turn
+soft caution reaches that maximum at 20 cm outside the complete padded
+pivot circle, while braking and collision checks remain authoritative.
+
+Internal Go2 projections enable `height_in_intensities`: LaserScan intensities
+contain height above fitted ground only for the actual nearest endpoint.
+Interpolated/spread bins and unsupported heights are NaN. The approach-rate
+guard matches height-compatible endpoints, avoiding false incoming motion
+between different static height slices. Geometry braking still checks all
+scan ranges, including the expanded ranges; native near-field protection is
+unchanged. Generic direct projector use keeps height metadata disabled by
+default, and legacy scans retain the previous rate-estimation fallback.
+
 ```bash
 cd /home/fishbone/HAP_ws
 bash scripts/run_lio_navigation.sh
@@ -354,7 +478,7 @@ local Nav2 clearance overlay is enabled so reference-green floor is not
 mistaken for a safe goal inside a remembered obstacle's inflated footprint.
 Global Nav2 costs and raw scans remain optional displays.
 The Navigation 2 panel, goal tool and orbit view are included. Rendering
-targets 15 FPS; reference clouds publish at 1 Hz and live terrain at 8 Hz.
+targets 15 FPS; changed reference clouds publish at up to 2 Hz and live terrain at 10 Hz.
 Only the selected DWB or MPPI controller is constructed at startup.
 `config/lio_environment_full.rviz` carries the same restored display layout:
 
@@ -370,9 +494,8 @@ IMU initialization (8 seconds), stationary bootstrap map collection (5 seconds)
 and localization health validation are unchanged. A faster RViz window is not
 permission to send goals before localization and Nav2 are ready.
 
-Reference terrain cells are 0.15 x 0.15 m, drawn as 0.14 m flat squares.
-The live traversability grid uses 0.08 m cells; Nav2 uses 0.04 m local and
-0.08 m global cells. Changing RViz's square size changes only its appearance.
+Reference terrain cells are 0.10 x 0.10 m. The live traversability grid uses
+0.08 m cells; LIO Nav2 uses 0.04 m local and global cells. Changing RViz's square size changes only its appearance.
 Changing a grid's resolution changes geometry/detail, memory and processing:
 halving the cell width gives about four times as many cells for the same area.
 The stock Navigation 2 panel's `Localization: inactive` refers to AMCL, which
@@ -380,24 +503,26 @@ this FAST-LIO mapping launch does not start. Check `/lio/localization_valid`
 instead; Nav2's `Navigation` status should be `active` before sending a goal.
 
 `environment_mapper.py` pairs cached dense body scans with the timestamps in
-the corrected keyframe path. History is rebuilt from retained body scans
-when optimized poses change, so a loop correction does not keep both the old
-and corrected copies. Proven clearance from obstacle memory removes matching
+the corrected keyframe path. History uses 2 m world tiles with an 80 cm floor-support halo. Only tiles
+affected by changed observations and their neighbours are revoxelized and
+flattened. A corrected pose invalidates both old and new tiles, so a loop
+correction does not keep both copies. Proven clearance from obstacle memory removes matching
 old above-floor points from these scans, so later pose correction cannot put
 a departed moving object back. A newer keyframe may observe a real object in
 the same place again. Floor points and unobserved volumes stay in the reference.
 The coarse graph fallback is disabled by default: it lacks observation identity
 and can repeatedly reinsert removed objects. `use_pose_graph_fallback:=true`
 is an optional environment-mapper parameter for inspecting an old graph after
-starting that node late. A fresh local scan provides a preview before
-the robot has moved enough to create a new keyframe.
+starting that node late. A fresh local scan provides a preview until dense keyframes are available.
+Afterwards the reference raster updates only with changed history; current
+scans continue through the independent live terrain/obstacle displays.
 
 These reference layers retain history, unlike the 0.35-second recent-observation
 window used by the live 2.5-D safety map. They deliberately do not feed old
-dynamic obstacles back into Nav2. Bounds default to 400 keyframes, an 8 m
-observation radius and at most 60 m grid extent, with a 3 Hz map update.
-When subscribed, historical structure and reference terrain publish at 1 Hz;
-the 2-D reference map updates on changed geometry, at up to 3 Hz. Recent live terrain uses at most three clouds,
+dynamic obstacles back into Nav2. Bounds default to 400 keyframes, a 6 m
+reference observation radius and at most 60 m grid extent. Changes are checked
+at 4 Hz; historical structure/cloud publication is capped at 2 Hz. The 2-D
+reference and terrain update on changed geometry, at up to 4 Hz. Recent live terrain uses at most three clouds,
 reducing gait smear and duplicate ray-tracing work.
 In the default recent-observation mode, the local grid is cropped from the
 global live grid: classification, slope fitting and free-space raytracing run
@@ -409,12 +534,10 @@ is invalid. Parameters are in `config/environment_mapping.yaml`.
 
 This is online mapping and navigation: no prebuilt map is needed. The measured
 heights and terrain costs form a 2.5-D representation, projected to Nav2's 2D
-costmaps for SmacPlanner2D and DWB. Persistent reference mapping updates
-at 3 Hz; live terrain and the global costmap update at 8 Hz
-(125 ms nominal). Global/local costmap visualization target about 8/7.5 Hz.
-Their publication ceiling is 10 Hz so costmap timer boundaries do not skip every
-other publication at an equal configured update/publish rate. Local obstacle processing
-and control run at 15 Hz; the smoother and motion gate both run at 50 Hz. The loop-closure global
+costmaps for SmacPlanner2D and DWB. Reference changes are checked at 4 Hz;
+live terrain and the global costmap update at 10 Hz. Costmap publication ceilings
+are 20 Hz. Local costmap processing and control run at 20 Hz; the smoother
+and motion gate run at 50 Hz. The loop-closure global
 cloud is keyframe-driven, not a fixed-frequency stream. Actual rates and latency
 depend on sensor freshness, CPU scheduling, and growing-map size.
 
@@ -455,8 +578,18 @@ before trajectory simulation. Humble's ordinary iterator accepts minimum
 translation OR minimum yaw, which otherwise admits tiny walking arcs when
 turning quickly. Genuine in-place turns and normal walking arcs remain;
 all retained candidates still use the full trajectory footprint checks.
-The LIO behavior tree requests replans at 4 Hz and retries after a 400 ms
-pause when planning fails. DWB gives more weight to following the current path
+The LIO behavior tree checks the remaining four metres of its route at 5 Hz.
+It computes a new path when that route is blocked, the clicked goal changes,
+or the three-second refresh expires, retaining the current path otherwise.
+It retries after a 200 ms pause when planning fails. The global costmap uses a soft inflation
+radius of at least 42 cm. For the same goal, the planner checks the remaining
+route on the latest costmap and keeps it when its cost is close to the new
+route's cost. A blocked route can be replaced on the next replan.
+The planner can shift detour waypoints away from occupied cells where the
+same costmap shows more clearance. If the original goal is occupied, the behavior tree may follow a
+separate plan to a reachable waiting pose to its side. It keeps replanning
+for the original goal and only completes navigation at that goal.
+DWB gives more weight to following the current path
 so it can take a detour that initially moves away from the goal. The controller
 checks projected returns against the HAP near-contact region along its braking
 arc. In a narrow passage, DWB navigation uses both measured walls to steer
@@ -522,6 +655,8 @@ the gate rechecks the resulting braking arc and approaching-obstacle contact
 before emission, then records the command actually permitted. New stops and
 braking reductions apply immediately. The base receives depth-one velocity commands
 so old ramp samples do not queue ahead of a stop.
+After an obstacle blocks translation, restarting requires fresh forward scans
+showing a safe command over at least 80 ms of scan time.
 
 
 The forward-observation gate retains the timestamp of the last actual forward
@@ -533,37 +668,67 @@ An obstacle stop always resets this continuation budget to zero. New forward
 observations are required before restarting. Scan reception, scan header age,
 footprint and command deadlines remain independently enforced.
 
-The Go2 EDU profile caps forward speed at 0.55 m/s and turn speed at
-1.20 rad/s. The command bridge uses the same yaw ceiling. Fifty-Hz open-loop
-smoothing applies acceleration limits of 0.70 m/s² and 1.60 rad/s², with
-1.80 rad/s² yaw deceleration and small output deadbands (0.04 m/s, 0.05 rad/s)
-so ramping does not repeatedly jump between StopMove and a large command.
-Within 0.45 m of the goal the cap decreases continuously toward 0.24 m/s at
-the position tolerance, instead of stepping abruptly to a fixed slow speed.
-The outdoor profile uses 0.35 m/s and 0.70 rad/s while path alignment caps
-at 0.75 rad/s. The stable goal
-checker accepts position within 0.05 m and ignores final yaw in the default
-position-only mode. Replanning does not change the anchored goal position.
+All terrain selections share a 0.80 m/s forward ceiling and 1.40 rad/s yaw
+ceiling. Fifty-Hz open-loop smoothing retains 0.85 m/s² forward acceleration,
+1.10 m/s² braking and 2.00/2.20 rad/s² yaw acceleration/deceleration. Measured
+clearance still lowers translation toward 0.26 m/s in tight passages; independent
+collision and observation-freshness gates remain active. The controller slows
+near the goal and accepts a position within 0.10 m without final yaw alignment.
+Legacy terrain selection retains localization/progress settings, without separate
+motion, inflation or costmap-size overrides.
 
-The 0.76 x 0.40 m nominal body/stance rectangle now has 0.05 m padding on
-all sides: the effective planning envelope is 0.86 x 0.50 m. This reserves
-space for foot swing and pose uncertainty; it is not a measurement of the
-actual gait or a guarantee of 5 cm real clearance. Verify the moving feet
-and sensor extrinsics on the physical robot. Both costmaps use this envelope.
-For the indoor profile, local/global inflation radii are both 0.28 m
-with cost scaling factor 8. The protected half-width is 0.25 m,
-leaving a nominal 0.03 m gradual preference band.
-Local planning uses a 4 x 4 m rolling window centred on the robot.
-The existing 4/8 cm grid cells quantize the visible boundary. Rough outdoor
-profiles retain wider inflation fields and their former cost gradients.
-Inflation radius is measured from an obstacle and is not a hard clearance bound.
-The default RViz Map display now shows this actual navigation costmap instead
-of the historical reference map, making blocked and high-cost regions visible.
-Persistent reference mapping and export continue in the background.
+In open space, DWB applies a soft preference for at least 0.65 m/s when
+clearance permits and the goal is more than 1 m away. This preference disappears
+in tight clearance and never admits a rejected collision/gait candidate. While
+measured translation is established, small same-goal replans can stay with the
+checked walking controller up to 0.95 rad of heading error. Initial alignment,
+narrow passages, stopped motion, stale commands, sharp turns and failed tracking
+retain their alignment/recovery checks. Sensor-age limits remain unchanged.
 
-The fixed hard-stop rectangle matches that padded planning envelope:
-0.45 m forward/backward and 0.27 m to either side. It no longer demands a
-separate 0.76 m-wide passage after the planner has accepted a narrower path.
+The factory LiDAR adapter runs one latest-only deskew job outside its ROS
+receive callbacks. Odometry retains a bounded burst buffer for time interpolation;
+only validated, still-fresh results are published with their original acquisition
+time. Optional single-origin clearance rays reject moving origins before doing
+a second full per-point interpolation. `/unitree/navigation_source/status` includes
+processing time and pending-job state. Motion-gate logs include raw/Unitree reasons
+and the specific reason, input and output of a safety intervention.
+
+
+The independent physical execution envelope remains 0.76 x 0.35 m. LIO global
+planning retains its physical-width hard band and 0.42 m soft inflation, while
+local inflation remains 0.18 m. The local controller window is 5 x 5 m. Live
+terrain grids are 6 x 6 m locally and 16 x 16 m globally, with a matching
+16 x 16 m rolling Nav2 global window (36% fewer cells than 20 x 20 m).
+Targets must lie inside this current planning window, approximately 8 m per
+axis from the robot with room for the route; long detours can require intermediate
+goals. Saved reference-map extent is independent of this window. The raw lidar,
+odometry, loop-closure descriptors and 5 m obstacle-observation range are retained.
+Reference integration within 6 m does not crop the localization input. The 3-D
+reference display samples across the whole map instead of favouring the origin;
+its display budget does not remove observations from navigation or saved maps.
+The historical display source merges supported floor duplicates before applying
+its shared 16,000-point budget. Near, medium and far reference levels carry
+their display size and height together; the UI renders three disjoint 3-D box
+clouds, plus fresh live obstacle boxes. Distant geometry is coarsened before
+budget truncation so growing wall detail does not uniformly remove nearby
+floor cells. This display selection does not crop the saved reference geometry.
+Raw planar terrain/cost overlays are hidden in this view. A low historical band
+is merged for display only when its XY column contains a measured fitted floor
+and its vertical difference is at most 8 cm. Unsupported low samples and raised
+structures remain. Navigation grids, raw observations, saved geometry and
+collision thresholds are unchanged.
+
+RViz's box size changes glyph appearance, not the number of input points.
+Display voxel sampling controls the number of distinct representatives before
+the 16,000-point cap; increasing XY bins can reduce processing/rendering work
+at the cost of visual detail. Display sampling and glyph sizes must agree.
+Navigation cell resolution is an independent control and is unchanged here.
+`/loop_closure/global_map` is assembled only with subscribers; a pending
+reference is published when a subscriber attaches, including while stationary.
+
+
+The fixed hard-stop rectangle uses the same configured physical protection:
+0.38 m forward/backward and 0.175 m to either side.
 Protection beyond the fixed rectangle uses a speed-dependent braking arc,
 including scan age, 0.25 s reaction allowance and uniform deceleration at
 the configured 0.90 m/s² / 1.50 rad/s² limits. At 0.45 m/s with 80 ms scan
@@ -573,7 +738,7 @@ physical braking guarantee. Humble's
 STOP condition uses `count > max_points`, so `EmergencyStop.max_points: 0`
 stops for even one valid obstacle return. APPROACH keeps `max_points: 1`:
 using zero there would stop an empty scene due to its different current-pose
-comparison. It predicts the live padded footprint for 1 second.
+comparison. It predicts the live protected footprint for 1 second.
 
 The downstream gate checks every observed point through that braking arc,
 including combined forward/turn motion and rear-corner sweep. If needed it

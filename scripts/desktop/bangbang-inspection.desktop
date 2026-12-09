@@ -1,0 +1,12 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=邦邦巡检平台
+Comment=启动交互与巡检平台，默认打开巡检工作台
+Exec=/bin/bash /home/fishbone/FISH_ws/scripts/run_ui_desktop.sh
+TryExec=/bin/bash
+Path=/home/fishbone/FISH_ws
+Icon=/home/fishbone/FISH_ws/go2_jiaohu/go2_ui/resources/icons/daoh.svg
+Terminal=false
+StartupNotify=false
+Categories=Utility;

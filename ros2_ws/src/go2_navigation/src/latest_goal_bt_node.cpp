@@ -3,10 +3,12 @@
 
 #include <string>
 #include <memory>
+#include <cmath>
 
 #include "behaviortree_cpp_v3/action_node.h"
 #include "behaviortree_cpp_v3/bt_factory.h"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "nav_msgs/msg/path.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -68,9 +70,37 @@ private:
   bool have_goal_{false};
 };
 
+class PathEndsAtGoal : public BT::SyncActionNode
+{
+public:
+  using BT::SyncActionNode::SyncActionNode;
+
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<nav_msgs::msg::Path>("path"),
+      BT::InputPort<geometry_msgs::msg::PoseStamped>("goal")};
+  }
+
+  BT::NodeStatus tick() override
+  {
+    geometry_msgs::msg::PoseStamped goal;
+    nav_msgs::msg::Path path;
+    if (!getInput("goal", goal) || !getInput("path", path) || path.poses.empty() ||
+      path.header.frame_id != goal.header.frame_id)
+    {
+      return BT::NodeStatus::FAILURE;
+    }
+    const auto & end = path.poses.back().pose.position;
+    const auto & target = goal.pose.position;
+    return std::hypot(end.x - target.x, end.y - target.y) <= 1.e-4 ?
+           BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+  }
+};
+
 }  // namespace go2_navigation
 
 BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<go2_navigation::LatestGoalPose>("LatestGoalPose");
+  factory.registerNodeType<go2_navigation::PathEndsAtGoal>("PathEndsAtGoal");
 }

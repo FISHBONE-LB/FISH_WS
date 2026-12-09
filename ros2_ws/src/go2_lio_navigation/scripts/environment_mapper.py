@@ -2,25 +2,31 @@
 """Persistent environment reference map, corrected-keyframe terrain, and export."""
 
 import collections
+from concurrent.futures import ThreadPoolExecutor
 from array import array
 import datetime
 import json
 import os
+import time
 from pathlib import Path
 
 import numpy as np
 import rclpy
-from nav_msgs.msg import OccupancyGrid, Path as NavPath
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import OccupancyGrid, Path as NavPath, Odometry
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 import yaml
+from go2_navigation.driving_cloud import reference_display_samples
+from go2_navigation.runtime_guard import spin_with_signals
 
-from environment_grid import (build_layers, pose_matrix, transform_points, voxel_filter,
-                              cleared_point_mask)
+from environment_grid import (ReferenceTileCache, build_layers, cleared_point_mask,
+                              pose_matrix, transform_points, voxel_filter, reference_self_keep)
 
 
 def stamp_ns(stamp):
@@ -50,20 +56,22 @@ def xyz_from_cloud(cloud):
     return points[np.isfinite(points).all(axis=1)]
 
 
-def cloud_message(points, stamp, frame, costs=None):
+def cloud_message(points, stamp, frame, values=None, value_field='intensity', display_sizes=None):
     result = PointCloud2()
     result.header.stamp, result.header.frame_id = stamp, frame
     result.height, result.width = 1, len(points)
-    names = ['x', 'y', 'z'] if costs is None else ['x', 'y', 'z', 'intensity']
+    names = ['x', 'y', 'z'] if values is None else ['x', 'y', 'z', value_field]
+    if display_sizes is not None:names.append('display_size')
     result.fields = [PointField(name=name, offset=i*4, datatype=PointField.FLOAT32, count=1)
                      for i, name in enumerate(names)]
-    values = points if costs is None else np.column_stack([points, costs])
+    coordinates = points if values is None else np.column_stack([points, values])
+    if display_sizes is not None:coordinates=np.column_stack([coordinates,display_sizes])
     result.point_step = 4 * len(names)
     result.row_step = result.point_step * len(points)
     result.is_dense = True
     # Generated ROS setters otherwise validate every byte in Python. The
     # typed array takes the fast path with exactly the same PointCloud2 layout.
-    result.data = array('B', np.asarray(values, dtype='<f4').tobytes())
+    result.data = array('B', np.asarray(coordinates, dtype='<f4').tobytes())
     return result
 
 
@@ -76,9 +84,22 @@ class EnvironmentMapper(Node):
         self.frame = param('map_frame', 'map')
         self.odom_frame = param('odom_frame', 'odom_lio')
         self.sensor_frame = param('sensor_frame', 'livox_frame')
-        self.resolution = float(param('resolution', 0.15))
-        self.leaf = float(param('keyframe_voxel_size', 0.10))
-        self.max_range = float(param('mapping_range', 8.0))
+        self.reference_self_filter=bool(param('reference_self_filter',False))
+        self.reference_structure_confirmation=bool(param('reference_structure_confirmation',False))
+        self.reference_near_radius=float(param('reference_near_radius',1.0))
+        self.reference_view_baseline=float(param('reference_view_baseline',.20))
+        if not all(np.isfinite(v) and v>0. for v in
+                   (self.reference_near_radius,self.reference_view_baseline)):
+            raise ValueError('Reference viewing radius and baseline must be finite and positive')
+        self.self_filter_frame=param('self_filter_frame','base_link_3d')
+        self.self_filter_front_x=float(param('self_filter_front_x',.19))
+        if not np.isfinite(self.self_filter_front_x) or not 0.<=self.self_filter_front_x<=.38:
+            raise ValueError('Reference body mask must match the protected Go2 body [0, .38]')
+        self.resolution = float(param('resolution', 0.10))
+        self.leaf = float(param('keyframe_voxel_size', 0.05))
+        self.flat_ground_tolerance = float(param('flat_ground_tolerance', 0.05))
+        self.overlapping_floor_tolerance = float(param('overlapping_floor_tolerance', 0.08))
+        self.max_range = float(param('mapping_range', 6.0))
         self.min_z = float(param('min_sensor_height', -1.40))
         self.max_z = float(param('max_sensor_height', 1.50))
         self.max_keyframes = int(param('max_keyframes', 400))
@@ -86,13 +107,32 @@ class EnvironmentMapper(Node):
         self.min_points = int(param('min_points_per_cell', 2))
         self.rate = float(param('update_rate', 1.0))
         self.cloud_rate = float(param('cloud_publish_rate', 1.0))
+        self.refresh_period = float(param('keyframe_refresh_period', .5))
+        self.refresh_window = float(param('keyframe_refresh_window', .60))
+        if not (.2 <= self.refresh_period <= 2. and .2 <= self.refresh_window <= 1.):
+            raise ValueError('Invalid bounded keyframe refresh interval')
+        self.last_refresh = -1.e30
+        self.raw_poses = collections.OrderedDict()
+        self.anchor_raw_poses = {}
+        self.scan_observed = {}
+        self.scan_ground = {}
+        self.scan_origins = {}
+        self.world_origin_cache = {}
+        self.view_extrinsics = {}
+        self.pending_floor = {}
+        self.ground_planes = collections.OrderedDict()
+        self.ground_extrinsics = {}
         self.last_cloud_publish = -1.e30
+        self.last_structure_publish = -1.e30
         self.max_preview_age = float(param('max_preview_age', 0.8))
         self.use_graph_fallback=bool(param('use_pose_graph_fallback',False))
         self.output_directory = param('output_directory', '')
         self.parent_launch_pid = int(param('parent_launch_pid', 0))
         if min(self.resolution, self.leaf, self.rate, self.max_extent) <= 0:
             raise ValueError('Environment map limits must be positive')
+        if any(not np.isfinite(value) or value < 0. for value in
+               (self.flat_ground_tolerance, self.overlapping_floor_tolerance)):
+            raise ValueError('Ground flattening tolerance must be finite and non-negative')
         self.tf = Buffer()
         self.listener = TransformListener(self.tf, self)
         self.valid = False
@@ -103,13 +143,22 @@ class EnvironmentMapper(Node):
         self.fallback = None
         self.fallback_pending = None
         self.last_layers = None
+        self.last_surface_layers = None
         self.grid_bounds = None
         self.last_cloud = None
         self.last_geometry = None
         self.last_status = None
         self.pose_revision = 0
         self.history_revision = -1
+        self.published_structure_revision = -1
         self.history_points = np.empty((0, 3), dtype=np.float32)
+        self.history_heights = np.empty(0, dtype=np.float32)
+        self.history_tiles = ReferenceTileCache(
+            self.leaf, self.flat_ground_tolerance, self.overlapping_floor_tolerance,
+            near_radius=self.reference_near_radius,view_baseline=self.reference_view_baseline)
+        self.reference_executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reference-map')
+        self.reference_future=None
+        self.reference_future_revision=-1
         self.world_cache={}
         self.pending_clears=collections.deque(maxlen=64)
         self.last_build_key=None
@@ -117,12 +166,19 @@ class EnvironmentMapper(Node):
                              durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.environment_pub = self.create_publisher(
             PointCloud2, '/mapping/environment_cloud', latched)
+        self.structure_pub = self.create_publisher(
+            PointCloud2, '/mapping/historical_structure', latched)
         self.surface_pub = self.create_publisher(PointCloud2, '/mapping/terrain_surface', latched)
         self.map_pub = self.create_publisher(OccupancyGrid, '/mapping/environment_map', latched)
-        self.create_subscription(PointCloud2, '/cloud_registered_body', self.on_body,
-                                 qos_profile_sensor_data)
+        # A reference rebuild used to block subscription callbacks for up to
+        # half a second. Preserve the time-paired inputs across that work;
+        # stamps and the existing freshness checks remain unchanged.
+        input_qos=QoSProfile(depth=30,reliability=ReliabilityPolicy.BEST_EFFORT)
+        self.create_subscription(PointCloud2, '/cloud_registered_body', self.on_body,input_qos)
         self.create_subscription(PointCloud2, '/cloud_registered', self.on_preview,
                                  qos_profile_sensor_data)
+        self.create_subscription(Odometry, '/Odometry_validated', self.on_raw_pose,64)
+        self.create_subscription(PoseStamped,'/perception/deskewed_ground_plane',self.on_ground,64)
         self.create_subscription(NavPath, '/loop_closure/corrected_path', self.on_path, latched)
         if self.use_graph_fallback:
             self.create_subscription(
@@ -152,6 +208,163 @@ class EnvironmentMapper(Node):
         if self.valid:
             self.preview = message
 
+    def on_raw_pose(self, message):
+        values = pose_array(message.pose.pose)
+        if not np.isfinite(values).all():
+            return
+        key = stamp_ns(message.header.stamp)
+        self.raw_poses[key] = values
+        while len(self.raw_poses) > 128:
+            self.raw_poses.popitem(last=False)
+
+    def on_ground(self, message):
+        self.ground_planes[stamp_ns(message.header.stamp)] = message
+        while len(self.ground_planes)>128:self.ground_planes.popitem(last=False)
+
+    def measured_heights(self,points,stamp,frame):
+        plane = self.ground_planes.get(stamp)
+        if plane is None:return None
+        key = (plane.header.frame_id,frame)
+        if key not in self.ground_extrinsics:
+            try:
+                tf = self.tf.lookup_transform(*key,rclpy.time.Time())
+                p,q = tf.transform.translation,tf.transform.rotation
+                self.ground_extrinsics[key] = pose_matrix((p.x,p.y,p.z,q.x,q.y,q.z,q.w))
+            except Exception:return None
+        body = transform_points(points,self.ground_extrinsics[key])
+        p,q = plane.pose.position,plane.pose.orientation
+        values = (p.x,p.y,p.z,q.x,q.y,q.z,q.w)
+        if not np.isfinite(values).all() or abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1.)>.001:
+            return None
+        normal = np.array([2*(q.x*q.z+q.y*q.w),2*(q.y*q.z-q.x*q.w),1-2*(q.x*q.x+q.y*q.y)])
+        heights = (body-[p.x,p.y,p.z])@normal
+        return heights
+
+    def measured_floor(self,points,stamp,frame):
+        heights=EnvironmentMapper.measured_heights(self,points,stamp,frame)
+        return None if heights is None else np.isfinite(heights)&(np.abs(heights)<=self.flat_ground_tolerance)
+
+    def reference_input(self,points,stamp,frame):
+        heights=self.measured_heights(points,stamp,frame)
+        floor=None if heights is None else np.isfinite(heights)&(np.abs(heights)<=self.flat_ground_tolerance)
+        if not self.reference_self_filter:return points,floor
+        key=(self.self_filter_frame,frame)
+        if key not in self.ground_extrinsics:
+            try:
+                tf=self.tf.lookup_transform(*key,rclpy.time.Time())
+                p,q=tf.transform.translation,tf.transform.rotation
+                self.ground_extrinsics[key]=pose_matrix((p.x,p.y,p.z,q.x,q.y,q.z,q.w))
+            except Exception:
+                # An unknown mounting transform cannot justify discarding XYZ.
+                return points,floor
+        body=transform_points(points,self.ground_extrinsics[key])
+        keep=reference_self_keep(body,heights,self.self_filter_front_x,self.flat_ground_tolerance)
+        return points[keep],None if floor is None else floor[keep]
+
+    def complete_pending_floor(self):
+        # Ground fitting may finish after a keyframe has already been frozen.
+        # Keep bounded selected raw endpoints so the exact matching plane can
+        # still classify them. Missing planes remain unknown; no guessed floor.
+        now=self.get_clock().now().nanoseconds
+        for anchor,entries in list(self.pending_floor.items()):
+            remaining=[]
+            for stamp,frame,raw,indices in entries:
+                if now-stamp>2_000_000_000:continue
+                flags=self.measured_floor(raw,stamp,frame)
+                if flags is None:
+                    remaining.append((stamp,frame,raw,indices));continue
+                current=self.scan_ground[anchor].copy()
+                current[indices]=flags
+                self.scan_ground[anchor]=current
+                self.pose_revision+=1
+            if remaining:self.pending_floor[anchor]=remaining
+            else:self.pending_floor.pop(anchor,None)
+
+    def viewing_origin(self,frame):
+        """Actual body centre in the acquisition sensor frame, never the anchor.
+
+        The LiDAR's offset traces an arc during a stationary body turn. Using
+        the sensor or keyframe position would mistake that arc for translated
+        corroboration. Unknown mounting provenance must retain geometry.
+        """
+        if not self.reference_structure_confirmation:return np.full(3,np.nan,dtype=np.float32)
+        if frame not in self.view_extrinsics:
+            try:
+                tf=self.tf.lookup_transform(frame,self.self_filter_frame,rclpy.time.Time())
+                p=tf.transform.translation
+                origin=np.array([p.x,p.y,p.z],dtype=np.float32)
+                if not np.isfinite(origin).all():return np.full(3,np.nan,dtype=np.float32)
+                self.view_extrinsics[frame]=origin
+            except Exception:return np.full(3,np.nan,dtype=np.float32)
+        return self.view_extrinsics[frame]
+
+    def refresh_keyframe(self):
+        """Replace the active keyframe with recent scans, including at rest.
+
+        This is a bounded observation window in the existing graph anchor;
+        it creates no new optimizer variables. Frozen keyframes retain their
+        individually corrected poses and evidence-based clearing.
+        """
+        if not self.poses or not self.body_cache:
+            return
+        anchor = max(self.poses)
+        newest = self.body_cache[-1][0]
+        seconds = newest / 1.e9
+        age = self.get_clock().now().nanoseconds / 1.e9 - seconds
+        if not -.05 <= age <= .35 or seconds-self.last_refresh < self.refresh_period:
+            return
+        if anchor not in self.anchor_raw_poses:
+            if anchor in self.raw_poses:
+                self.anchor_raw_poses[anchor] = pose_matrix(self.raw_poses[anchor])
+            else:
+                # A mapper may start after the graph's last keyframe. Its
+                # corrected anchor and the current map correction recover the
+                # same raw anchor; this reference transform never drives motion.
+                correction = self.tf.lookup_transform(self.frame, self.odom_frame, rclpy.time.Time())
+                p,q = correction.transform.translation, correction.transform.rotation
+                map_from_odom = pose_matrix((p.x,p.y,p.z,q.x,q.y,q.z,q.w))
+                self.anchor_raw_poses[anchor] = np.linalg.inv(map_from_odom) @ pose_matrix(self.poses[anchor])
+        anchor_inverse = np.linalg.inv(self.anchor_raw_poses[anchor])
+        parts = []
+        floor_parts = []
+        origin_parts = []
+        missing = []
+        offset = 0
+        observed = None
+        for key, cloud in self.body_cache:
+            if key < anchor or newest-key > self.refresh_window*1.e9 or key not in self.raw_poses:
+                continue
+            points = xyz_from_cloud(cloud)
+            distance = np.sum(points[:,:2]**2,axis=1)
+            points = points[(distance <= self.max_range**2) &
+                            (points[:,2] >= self.min_z) & (points[:,2] <= self.max_z)]
+            points,floor=self.reference_input(points,key,cloud.header.frame_id)
+            relative = anchor_inverse @ pose_matrix(self.raw_poses[key])
+            parts.append(transform_points(points,relative))
+            origin=self.viewing_origin(cloud.header.frame_id)
+            origin=relative[:3,:3]@origin+relative[:3,3]
+            origin_parts.append(np.broadcast_to(origin,(len(points),3)))
+            floor_parts.append(np.zeros(len(points),dtype=bool) if floor is None else floor)
+            if floor is None:missing.append((key,cloud.header.frame_id,points,offset))
+            offset+=len(points)
+            observed = key
+        if not parts:
+            return
+        flags=np.concatenate(floor_parts)
+        self.scans[anchor],selected = voxel_filter(np.concatenate(parts),self.leaf,True,flags)
+        self.scan_ground[anchor] = flags[selected]
+        self.scan_origins[anchor]=np.concatenate(origin_parts).astype(np.float32)[selected]
+        self.world_origin_cache.pop(anchor,None)
+        self.pending_floor.pop(anchor,None)
+        for key,frame,raw,offset in missing:
+            indices=np.flatnonzero((selected>=offset)&(selected<offset+len(raw)))
+            if len(indices):self.pending_floor.setdefault(anchor,[]).append(
+                (key,frame,raw[selected[indices]-offset],indices))
+        self.scan_observed[anchor] = observed
+        self.world_cache.pop(anchor,None)
+        self.pose_revision += 1
+        self.last_refresh = seconds
+
     def on_path(self, message):
         if message.header.frame_id != self.frame:
             self.get_logger().error('Corrected path has unexpected frame')
@@ -161,6 +374,13 @@ class EnvironmentMapper(Node):
         if poses != self.poses:
             self.poses = poses
             self.scans = {k: v for k, v in self.scans.items() if k in poses}
+            self.world_cache = {k:v for k,v in self.world_cache.items() if k in poses}
+            self.anchor_raw_poses = {k:v for k,v in self.anchor_raw_poses.items() if k in poses}
+            self.scan_observed = {k:v for k,v in self.scan_observed.items() if k in poses}
+            self.scan_ground = {k:v for k,v in self.scan_ground.items() if k in poses}
+            self.scan_origins = {k:v for k,v in self.scan_origins.items() if k in poses}
+            self.world_origin_cache = {k:v for k,v in self.world_origin_cache.items() if k in poses}
+            self.pending_floor = {k:v for k,v in self.pending_floor.items() if k in poses}
             self.pose_revision += 1
 
     def on_fallback(self, message):
@@ -170,7 +390,8 @@ class EnvironmentMapper(Node):
     def on_clear_volumes(self,message):
         names=('x','y','z_min','z_max','radius')
         fields={f.name:f for f in message.fields}
-        if (message.height!=1 or not all(k in fields and fields[k].datatype==7 for k in names)
+        if (message.height!=1 or not message.width or
+                not all(k in fields and fields[k].datatype==7 for k in names)
                 or len(message.data)<message.width*message.point_step):return
         dtype=np.dtype({'names':names,'formats':['>f4' if message.is_bigendian else '<f4']*5,
                         'offsets':[fields[k].offset for k in names],'itemsize':message.point_step})
@@ -190,30 +411,48 @@ class EnvironmentMapper(Node):
         return cached[2]
 
     def apply_clear_volumes(self):
-        # The safety memory already paid for 3-D visibility and temporal
-        # confirmation. Re-use its proof; do not build another ray index here.
-        changed=False
+        # Batch confirmed clears so each keyframe is transformed and indexed
+        # once per evidence frame, even when several jobs finish in one tick.
+        batches = collections.defaultdict(list)
         for _ in range(len(self.pending_clears)):
-            header,volumes=self.pending_clears.popleft()
+            header, volumes = self.pending_clears.popleft()
+            batches[header.frame_id].append((header, volumes))
+        changed=False
+        for frame, batch in batches.items():
             try:
-                tf=self.tf.lookup_transform(header.frame_id,self.frame,rclpy.time.Time())
+                tf=self.tf.lookup_transform(frame,self.frame,rclpy.time.Time())
             except Exception:
-                self.pending_clears.append((header,volumes));continue
+                self.pending_clears.extend(batch)
+                continue
             t,q=tf.transform.translation,tf.transform.rotation
             frame_from_map=pose_matrix((t.x,t.y,t.z,q.x,q.y,q.z,q.w))
-            cleared_at=stamp_ns(header.stamp)
+            stamps = np.repeat([stamp_ns(header.stamp) for header, _ in batch],
+                               [len(volumes) for _, volumes in batch])
+            volumes = np.concatenate([volumes for _, volumes in batch])
+            latest = stamps.max()
+            lower = (volumes[:, :2] - volumes[:, 4, None]).min(axis=0)
+            upper = (volumes[:, :2] + volumes[:, 4, None]).max(axis=0)
             for stamp in list(self.scans):
                 # A later observation is allowed to put a real object back.
-                if stamp>cleared_at or stamp not in self.poses:continue
+                observed = self.scan_observed.get(stamp,stamp)
+                if observed>latest or stamp not in self.poses:continue
                 world=self.world_scan(stamp)
                 if not len(world):continue
                 points=transform_points(world,frame_from_map)
                 # Reject far keyframes before allocating a spatial index.
-                if (np.any(points[:,:2].max(axis=0)<(volumes[:,:2]-volumes[:,4,None]).min(axis=0)) or
-                    np.any(points[:,:2].min(axis=0)>(volumes[:,:2]+volumes[:,4,None]).max(axis=0))):continue
-                remove=cleared_point_mask(points,volumes)
+                if (np.any(points[:,:2].max(axis=0)<lower) or
+                        np.any(points[:,:2].min(axis=0)>upper)):continue
+                remove=cleared_point_mask(points,volumes[stamps >= observed])
                 if remove.any():
                     self.scans[stamp]=self.scans[stamp][~remove]
+                    if stamp in self.scan_ground:self.scan_ground[stamp]=self.scan_ground[stamp][~remove]
+                    if stamp in self.scan_origins:
+                        self.scan_origins[stamp]=self.scan_origins[stamp][~remove]
+                    self.world_origin_cache.pop(stamp,None)
+                    if stamp in self.pending_floor:
+                        new_indices=np.cumsum(~remove)-1
+                        self.pending_floor[stamp]=[(s,f,p[~remove[i]],new_indices[i[~remove[i]]])
+                            for s,f,p,i in self.pending_floor[stamp]]
                     self.world_cache.pop(stamp,None);changed=True
             if self.fallback is not None and len(self.fallback):
                 remove=cleared_point_mask(transform_points(self.fallback,frame_from_map),volumes)
@@ -235,22 +474,66 @@ class EnvironmentMapper(Node):
             radius = np.linalg.norm(points, axis=1)
             points = points[(radius > 0.25) & (radius < self.max_range) &
                             (points[:, 2] >= self.min_z) & (points[:, 2] <= self.max_z)]
-            self.scans[stamp] = voxel_filter(points, self.leaf)
+            points,floor=self.reference_input(points,closest,cloud.header.frame_id)
+            self.scans[stamp],selected = voxel_filter(points, self.leaf,True,floor)
+            if floor is not None:floor=floor[selected]
+            self.scan_ground[stamp]=np.zeros(len(self.scans[stamp]),dtype=bool) if floor is None else floor
+            # A nearby timestamp was historically accepted for coarse seeding.
+            # Without the exact acquisition pose it cannot establish a body
+            # viewing origin in this anchor. The later dense refresh replaces
+            # it with time-paired provenance; unknown origins retain geometry.
+            origin=self.viewing_origin(cloud.header.frame_id) if closest==stamp else np.full(3,np.nan)
+            self.scan_origins[stamp]=np.broadcast_to(origin,(len(self.scans[stamp]),3)).copy()
+            if floor is None:self.pending_floor[stamp]=[(closest,cloud.header.frame_id,
+                self.scans[stamp],np.arange(len(self.scans[stamp])))]
             self.pose_revision += 1
 
     def historical_cloud(self):
+        if self.reference_future is not None and self.reference_future.done():
+            future=self.reference_future
+            self.reference_future=None
+            try:
+                self.history_points,self.history_heights=future.result()
+                self.history_revision=self.reference_future_revision
+            except Exception as error:
+                self.get_logger().error('Reference rebuild failed: '+str(error),throttle_duration_sec=5.)
         if self.history_revision == self.pose_revision:
             return self.history_points
+        if self.reference_future is not None:
+            return self.history_points
         self.world_cache={k:v for k,v in self.world_cache.items() if k in self.scans}
-        chunks = [self.world_scan(stamp) for stamp in self.poses if stamp in self.scans]
+        observations = {stamp: self.world_scan(stamp) for stamp in self.poses if stamp in self.scans}
         if self.fallback is not None and len(self.scans) < len(self.poses):
             # A late-starting mapper cannot recover past dense body scans.
             # Use the already-corrected coarse graph cloud for that old area.
-            chunks.append(self.fallback)
-        points = np.concatenate(chunks) if chunks else np.empty((0, 3), dtype=np.float32)
-        self.history_points = voxel_filter(points, self.leaf)
-        self.history_revision = self.pose_revision
+            observations['fallback'] = self.fallback
+        # Arrays handed to this worker are immutable snapshots: every refresh,
+        # late label and confirmed clear replaces its old array. The worker
+        # owns the tile cache; only this ROS thread accepts completed results.
+        # One in-flight job bounds memory and preserves result ordering.
+        self.reference_future_revision=self.pose_revision
+        args=(observations,dict(self.scan_ground))
+        if getattr(self,'reference_structure_confirmation',False):
+            observers={}
+            for stamp in self.poses:
+                if stamp not in self.scans or stamp not in self.scan_origins:continue
+                origin,pose=self.scan_origins[stamp],self.poses[stamp]
+                cached=self.world_origin_cache.get(stamp)
+                if cached is None or cached[0]!=pose or cached[1] is not origin:
+                    world=transform_points(origin,pose_matrix(pose))[:,:2]
+                    cached=(pose,origin,world)
+                    self.world_origin_cache[stamp]=cached
+                observers[stamp]=cached[2]
+            args+= (observers,)
+        self.reference_future=self.reference_executor.submit(self.history_tiles.update,*args)
         return self.history_points
+
+    def destroy_node(self):
+        # No ROS entities are accessed by the worker. Drain it before freeing
+        # the owning node, including normal signal-driven shutdown.
+        executor=getattr(self,'reference_executor',None)
+        if executor is not None:executor.shutdown(wait=True,cancel_futures=True)
+        return super().destroy_node()
 
     def publish_map(self):
         if self.parent_launch_pid:
@@ -266,16 +549,38 @@ class EnvironmentMapper(Node):
                 return
         if not self.valid:
             return
+        started = time.perf_counter()
         try:
             self.reconcile_keyframes()
+            self.complete_pending_floor()
+            self.refresh_keyframe()
             if self.fallback_pending is not None:
                 self.fallback = xyz_from_cloud(self.fallback_pending)
                 self.fallback_pending = None
                 self.pose_revision += 1
             self.apply_clear_volumes()
             points = self.historical_cloud()
+            seconds = self.get_clock().now().nanoseconds / 1.e9
+            if (self.structure_pub.get_subscription_count() and
+                    self.published_structure_revision != self.history_revision and
+                    seconds-self.last_structure_publish >= 1./max(.1, self.cloud_rate)):
+                center = self.poses[max(self.poses)][:2] if self.poses else (0.,0.)
+                try:
+                    robot = self.tf.lookup_transform(self.frame,'base_link',rclpy.time.Time())
+                    center = (robot.transform.translation.x,robot.transform.translation.y)
+                except Exception:pass
+                display_points,display_heights,display_sizes = reference_display_samples(
+                    points,self.history_heights,center)
+                self.structure_pub.publish(cloud_message(
+                    display_points, self.get_clock().now().to_msg(), self.frame,
+                    display_heights, 'height_above_ground',display_sizes))
+                self.published_structure_revision = self.history_revision
+                self.last_structure_publish = seconds
             preview_key=None
-            if self.preview is not None:
+            # A current scan already has a separate live obstacle display and
+            # terrain lane. Once dense history exists it must not trigger a
+            # complete reference raster rebuild on every timer tick.
+            if not len(points) and self.preview is not None:
                 age = (self.get_clock().now().nanoseconds -
                        stamp_ns(self.preview.header.stamp)) / 1.e9
                 if -.05 <= age < self.max_preview_age:
@@ -293,7 +598,10 @@ class EnvironmentMapper(Node):
                     preview = preview[(np.linalg.norm(delta, axis=1) < self.max_range) &
                                       (delta[:, 2] >= self.min_z) & (delta[:, 2] <= self.max_z)]
                     points = np.concatenate([points, transform_points(preview, matrix)])
-            build_key=(self.pose_revision,preview_key)
+            # Inputs may advance while a background job is still running.
+            # Rasterize the completed geometry revision, never mark an older
+            # result as if it already represented those newer inputs.
+            build_key=(self.history_revision,preview_key)
             if build_key==self.last_build_key:
                 # Keep latched outputs; do not sort/rasterize old geometry on
                 # timer retries. A newly attached subscriber receives it too.
@@ -326,7 +634,7 @@ class EnvironmentMapper(Node):
                 grid.info.origin.position.z = (
                     float(np.percentile(layers['surface'][:, 2], 5)) - 0.04)
             grid.info.origin.orientation.w = 1.0
-            grid.data = layers['costs'].ravel().tolist()
+            grid.data = array('b', layers['costs'].ravel().tobytes())
             self.map_pub.publish(grid)
             self.last_layers, self.last_geometry = layers, points
             self.last_build_key=build_key
@@ -336,11 +644,22 @@ class EnvironmentMapper(Node):
                                        '%d terrain cells' % (*status, len(layers['surface'])),
                                        throttle_duration_sec=5.0)
                 self.last_status = status
+            elapsed = time.perf_counter() - started
+            if elapsed > 1. / self.rate:
+                self.get_logger().warning(
+                    'Reference map took %.0f ms: %d points, %d rebuilt tiles; '
+                    'live safety uses its independent observation stream' %
+                    (elapsed*1000, len(points), self.history_tiles.last_rebuilt_tiles),
+                    throttle_duration_sec=5.0)
         except Exception as error:
             self.get_logger().warning('Environment update skipped: %s' % error,
                                       throttle_duration_sec=5.0)
 
     def publish_reference_clouds(self,points,layers):
+        if self.surface_pub.get_subscription_count() > 0 and self.last_surface_layers is not layers:
+            self.surface_pub.publish(cloud_message(layers['surface'], self.get_clock().now().to_msg(),
+                                                   self.frame, layers['surface_costs']))
+            self.last_surface_layers = layers
         # Late RViz subscriptions need a latched 3-D sample even when geometry
         # has not changed. Cache its voxelization for that whole build revision.
         now=self.get_clock().now();seconds=now.nanoseconds/1.e9
@@ -351,9 +670,6 @@ class EnvironmentMapper(Node):
                 self.last_cloud=voxel_filter(points,self.resolution)
                 self.cloud_cache_key=key
             self.environment_pub.publish(cloud_message(self.last_cloud,now.to_msg(),self.frame))
-        if self.surface_pub.get_subscription_count()>0:
-            self.surface_pub.publish(cloud_message(layers['surface'],now.to_msg(),self.frame,
-                                                   layers['surface_costs']))
         self.last_cloud_publish=seconds
 
     def save(self, request, response):
@@ -397,12 +713,10 @@ class EnvironmentMapper(Node):
 
 
 def main():
-    rclpy.init()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = EnvironmentMapper()
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        spin_with_signals(node)
     finally:
         node.destroy_node()
         if rclpy.ok():

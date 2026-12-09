@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise low-obstacle sensing, planning, replanning and stopping on localhost."""
 
+import json
+from array import array
 import math
 import os
 from pathlib import Path
@@ -10,6 +12,7 @@ import sys
 import time
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from go2_navigation.safety_geometry import configured_protection
 from geometry_msgs.msg import Point32, PolygonStamped, PoseStamped, TransformStamped, Twist
 from lifecycle_msgs.msg import Transition
 from lifecycle_msgs.srv import ChangeState, GetState
@@ -23,7 +26,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import LaserScan, PointCloud2
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 from tf2_ros import TransformBroadcaster
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] /
@@ -32,10 +35,15 @@ from environment_mapper import cloud_message  # noqa: E402
 
 
 class Fixture(Node):
-    def __init__(self,publish_maps=True):
+    def __init__(self, publish_maps=True, direct_sensors=False, remember_obstacles=True):
         super().__init__('obstacle_pipeline_fixture')
         self.publish_maps=publish_maps
+        self.direct_sensors = direct_sensors
+        self.direct_scan_enabled = True
+        self.remember_obstacles = remember_obstacles
+        self.last_map_publish = 0.
         self.box_x = None
+        self.first_box_scan = None
         self.box_width = 0.44
         self.box_heights = None
         self.extra_points = None
@@ -54,13 +62,12 @@ class Fixture(Node):
         self.frame_stamp=None
         self.tf_lag = 0.0
         self.crossing_clearances = []
-        config = yaml.safe_load((Path(get_package_share_directory('go2_navigation')) /
-                                 'config/nav2_params.yaml').read_text())
+        config_path = Path(get_package_share_directory('go2_navigation')) / 'config/nav2_params.yaml'
+        config = yaml.safe_load(config_path.read_text())
         self.goal_tolerance=config['controller_server']['ros__parameters']['goal_checker']['xy_goal_tolerance']
         costmap = config['local_costmap']['local_costmap']['ros__parameters']
-        footprint = np.asarray(yaml.safe_load(costmap['footprint']))
-        self.half_length = float(np.max(np.abs(footprint[:, 0])))
-        self.half_width = float(np.max(np.abs(footprint[:, 1])))
+        front, rear, self.half_width = configured_protection(config_path)
+        self.half_length = max(front, rear)
         self.padded_length = self.half_length + costmap['footprint_padding']
         self.padded_width = self.half_width + costmap['footprint_padding']
         self.protection_margin = float(costmap['footprint_padding'])
@@ -72,11 +79,17 @@ class Fixture(Node):
         self.raw_history = []
         self.raw_command = Twist()
         self.monitor_command = Twist()
+        self.safety_state = {}
+        self.controller_state = {}
         self.scan = self.safe = self.costmap = self.fast_scan = None
         self.plans = []
         self.tf = TransformBroadcaster(self)
         self.cloud = self.create_publisher(PointCloud2, '/test/cloud', QoSProfile(depth=1))
         self.fast_cloud = self.create_publisher(PointCloud2, '/test/cloud_fast', QoSProfile(depth=1))
+        self.raw_cloud = self.create_publisher(PointCloud2, '/livox/lidar', qos_profile_sensor_data)
+        if self.direct_sensors:
+            self.obstacle_cloud = self.create_publisher(PointCloud2, '/obstacles/deskewed', 1)
+            self.ground_plane = self.create_publisher(PoseStamped, '/perception/deskewed_ground_plane', 1)
         self.direct_scan = self.create_publisher(LaserScan, '/scan', 1)
         self.direct_fast_scan = self.create_publisher(LaserScan, '/scan_safety', 1)
         self.command = self.create_publisher(Twist, '/cmd_vel', 1)
@@ -99,6 +112,11 @@ class Fixture(Node):
         self.create_subscription(Twist, '/cmd_vel_nav', raw_command, 10)
         self.create_subscription(
             Twist, '/cmd_vel_safe', lambda m: setattr(self, 'monitor_command', m), 10)
+        if self.direct_sensors:
+            self.create_subscription(String, '/safety/motion_diagnostics',
+                lambda m: setattr(self, 'safety_state', json.loads(m.data)), qos_profile_sensor_data)
+            self.create_subscription(String, '/navigation/controller_diagnostics',
+                lambda m: setattr(self, 'controller_state', json.loads(m.data)), qos_profile_sensor_data)
         self.create_subscription(
             OccupancyGrid, '/global_costmap/costmap', self.on_costmap, latched)
         self.create_subscription(
@@ -109,6 +127,8 @@ class Fixture(Node):
         self.frame_dt = 1./15.
         self.create_timer(self.frame_dt, self.step)
         self.create_timer(0.05, self.send_command)
+        self.raw_returns = np.array([[2., 0., 0.], [2., .1, 0.], [2., -.1, 0.]])
+        self.create_timer(.025, self.publish_raw_returns)
         self.floor_points = np.array([[x, y] for x in np.arange(0.5, 4.6, 0.12)
                                       for y in np.arange(-2.5, 2.6, 0.12)])
 
@@ -125,12 +145,11 @@ class Fixture(Node):
     def on_update(self, message):
         if self.costmap is None:
             return
-        grid = np.asarray(self.costmap.data).reshape(
-            self.costmap.info.height, self.costmap.info.width).copy()
+        grid = np.frombuffer(self.costmap.data, dtype=np.int8).reshape(
+            self.costmap.info.height, self.costmap.info.width)
         grid[message.y:message.y + message.height,
-             message.x:message.x + message.width] = np.asarray(message.data).reshape(
+             message.x:message.x + message.width] = np.frombuffer(message.data, dtype=np.int8).reshape(
                  message.height, message.width)
-        self.costmap.data = grid.ravel().tolist()
 
     def send_command(self):
         if self.command_enabled:
@@ -139,17 +158,25 @@ class Fixture(Node):
             message.angular.z = self.command_angular
             self.command.publish(message)
 
+    def publish_raw_returns(self):
+        self.raw_cloud.publish(cloud_message(
+            self.raw_returns, self.get_clock().now().to_msg(), 'livox_frame'))
+
     def step(self):
         if self.simulate_motion and time.monotonic()-self.last_trace_time > 2.:
             self.last_trace_time = time.monotonic()
-            print('SIM pose=(%.3f,%.3f,%.3f) raw=(%.3f,%.3f) safe=(%.3f,%.3f)' % (
+            print('SIM pose=(%.3f,%.3f,%.3f) raw=(%.3f,%.3f) safe=(%.3f,%.3f) %s %s' % (
                 self.x,self.y,self.yaw,self.raw_command.linear.x,self.raw_command.angular.z,
                 self.safe.linear.x if self.safe else 0.,
-                self.safe.angular.z if self.safe else 0.),flush=True)
+                self.safe.angular.z if self.safe else 0.,
+                self.controller_state.get('mode', ''), self.safety_state.get('stop_reason', '')),
+                flush=True)
         if self.simulate_motion and self.safe is not None:
             self.yaw += self.safe.angular.z * self.frame_dt
-            self.x += self.safe.linear.x * math.cos(self.yaw) * self.frame_dt
-            self.y += self.safe.linear.x * math.sin(self.yaw) * self.frame_dt
+            if not getattr(self,'freeze_translation',False):
+                self.x += self.safe.linear.x * math.cos(self.yaw) * self.frame_dt
+                self.y += self.safe.linear.x * math.sin(self.yaw) * self.frame_dt
+        if self.simulate_motion and self.box_x is not None:
             c, s = math.cos(self.yaw), math.sin(self.yaw)
             corners = np.array([[self.padded_length, self.padded_width],
                                 [self.padded_length, -self.padded_width],
@@ -215,15 +242,20 @@ class Fixture(Node):
                 (-self.padded_length, -self.padded_width),
                 (-self.padded_length, self.padded_width))]
             self.footprint.publish(shape)
-        for pub, frame, size in [(self.local, 'odom_lio', 100), (self.global_map, 'map', 200)]:
-            if not self.publish_maps:break
+        now = time.monotonic()
+        maps = [(self.local, 'odom_lio', 100), (self.global_map, 'map', 200)]
+        if self.direct_sensors:
+            maps = ([(self.local, 'odom_lio', 80), (self.global_map, 'odom_lio', 120)]
+                    if now - self.last_map_publish >= .25 else [])
+        for pub, frame, size in maps if self.publish_maps else []:
             grid = OccupancyGrid()
             grid.header.stamp, grid.header.frame_id = stamp, frame
             grid.info.resolution, grid.info.width, grid.info.height = 0.1, size, size
             grid.info.origin.position.x = grid.info.origin.position.y = -size*0.05
             grid.info.origin.orientation.w = 1.0
-            grid.data = [0] * (size*size)
+            grid.data = array('b', [0]) * (size*size)
             pub.publish(grid)
+            self.last_map_publish = now
         if self.scan_override is not None:
             scan = LaserScan()
             scan.header.stamp, scan.header.frame_id = stamp, 'base_link'
@@ -254,14 +286,38 @@ class Fixture(Node):
                     relative = relative @ np.array([[c, -s], [s, c]])
                     assert not np.any((np.abs(relative[:, 0]) < self.padded_length) &
                                       (np.abs(relative[:, 1]) < self.padded_width)), 'Gait envelope hit obstacle'
-            if self.simulate_motion:
+            if self.simulate_motion or self.direct_sensors:
                 points[:, :2] -= (self.x, self.y)
                 c, s = math.cos(self.yaw), math.sin(self.yaw)
                 points[:, :2] = points[:, :2] @ np.array([[c, -s], [s, c]])
-                points = points[np.abs(np.arctan2(points[:, 1], points[:, 0])) < math.pi / 3]
+                if not self.direct_sensors:
+                    points = points[np.abs(np.arctan2(points[:, 1], points[:, 0])) < math.pi / 3]
             message = cloud_message(points, stamp, 'base_link')
             if self.lio_enabled: self.cloud.publish(message)
-            self.fast_cloud.publish(message)
+            if self.direct_sensors:
+                scan = LaserScan()
+                scan.header = message.header
+                scan.angle_min, scan.angle_max, scan.angle_increment = -math.pi, math.pi, math.pi/360
+                scan.range_min, scan.range_max = .1, 5.5
+                obstacles = points[points[:, 2] > self.floor_z + .05]
+                observed = obstacles if self.remember_obstacles else obstacles[:0]
+                self.obstacle_cloud.publish(cloud_message(observed, stamp, 'base_link'))
+                floor = PoseStamped()
+                floor.header = message.header
+                floor.pose.position.z, floor.pose.orientation.w = self.floor_z, 1.
+                self.ground_plane.publish(floor)
+                angles = np.arctan2(obstacles[:, 1], obstacles[:, 0])
+                indexes = np.rint((angles + math.pi) / (math.pi/360)).astype(int)
+                ranges = np.full(721, np.inf)
+                np.minimum.at(ranges, indexes, np.hypot(obstacles[:, 0], obstacles[:, 1]))
+                scan.ranges = ranges.tolist()
+                if self.direct_scan_enabled:
+                    self.direct_scan.publish(scan)
+                    self.direct_fast_scan.publish(scan)
+                if self.first_box_scan is None and len(obstacles):
+                    self.first_box_scan = time.monotonic()
+            else:
+                self.fast_cloud.publish(message)
 
     def until(self, predicate, timeout=12):
         deadline = time.monotonic() + timeout
@@ -275,6 +331,8 @@ class Fixture(Node):
             details = ' (height=%s box=%s scan finite=%d inf=%d nan=%d)' % (
                 self.floor_z, self.box_x, np.isfinite(r).sum(),
                 np.isinf(r).sum(), np.isnan(r).sum())
+        if self.direct_sensors:
+            details += f' controller={self.controller_state} safety={self.safety_state}'
         raise AssertionError('Timed out in isolated obstacle pipeline' + details)
 
     def lifecycle(self, transition):
@@ -294,18 +352,24 @@ class Fixture(Node):
         goal.pose.orientation.z = 1.0  # Requested heading opposite the arrival direction.
         return goal
 
+    def wait_active(self, name):
+        client = self.create_client(GetState, f'/{name}/get_state')
+        self.until(client.service_is_ready)
+        try:
+            for _ in range(40):
+                state = client.call_async(GetState.Request())
+                self.until(state.done)
+                if state.result().current_state.label == 'active':
+                    return
+                ready = time.monotonic() + 0.1
+                self.until(lambda: time.monotonic() > ready)
+            raise AssertionError(f'{name} did not become active')
+        finally:
+            self.destroy_client(client)
+
     def plan(self, target=None):
         self.until(self.planner.server_is_ready)
-        client = self.create_client(GetState, '/planner_server/get_state')
-        self.until(client.service_is_ready)
-        for _ in range(40):
-            state = client.call_async(GetState.Request())
-            self.until(state.done)
-            if state.result().current_state.label == 'active':
-                break
-            ready = time.monotonic() + 0.1
-            self.until(lambda: time.monotonic() > ready)
-        assert state.result().current_state.label == 'active'
+        self.wait_active('planner_server')
         request = ComputePathToPose.Goal()
         request.goal, request.planner_id = target or self.goal_pose(), 'GridBased'
         future = self.planner.send_goal_async(request)
@@ -317,39 +381,195 @@ class Fixture(Node):
         return result.result().result.path
 
 
+def start_navigation(fixture, processes, use_composition=True):
+    with_memory = '--current-scan-layer' in sys.argv
+    if with_memory:
+        # Keep the same persistent memory that backs the production scan layer.
+        health = fixture.create_publisher(Bool, '/lio/localization_valid',
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
+        fixture.create_timer(.05, lambda: health.publish(Bool(data=True)))
+        memory_script = (Path(get_package_prefix('go2_lio_navigation')) /
+                         'lib/go2_lio_navigation/obstacle_memory.py')
+        processes.append(subprocess.Popen(['/usr/bin/python3', str(memory_script),
+            '--ros-args', '-p', 'raw_cloud_topic:=/test/cloud', '-p', 'full_pose_topic:=/odom']))
+    processes.append(subprocess.Popen([
+        'ros2', 'launch', 'go2_navigation', 'go2_nav2.launch.py',
+        'mapping_mode:=true', 'lio_mode:=true', 'use_obstacle_memory:='+str(with_memory).lower(),
+        'use_composition:='+str(use_composition).lower(),
+        'log_level:=error'], start_new_session=True))
+
+
+def check_dynamic_detour(fixture):
+    fixture.floor_z = -.37
+    fixture.floor_points = np.array([[x, y] for x in np.arange(-5, 5.1, .3)
+                                    for y in np.arange(-5, 5.1, .3)])
+    assert max(abs(p.pose.position.y) for p in fixture.plan().poses) < .15
+    fixture.simulate_motion = True
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    fixture.until(fixture.navigator.server_is_ready)
+    fixture.wait_active('bt_navigator')
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    fixture.until(lambda: fixture.safe is not None and fixture.safe.linear.x > .40)
+
+    fixture.box_width = .60
+    fixture.box_x, fixture.box_y = fixture.x + .63, fixture.y
+    first_plan = len(fixture.plans)
+    fixture.until(lambda: fixture.first_box_scan is not None, timeout=.5)
+    appeared = fixture.first_box_scan
+    def stop_samples():
+        return [t for t, vx, wz in fixture.safe_history if t >= appeared and
+                abs(vx) < 1.e-6 and abs(wz) < 1.e-6]
+    fixture.until(stop_samples, timeout=.35)
+    stopped = stop_samples()[0]
+    assert stopped - appeared < .25
+    fixture.until(lambda: any(any(
+        abs(p.pose.position.x - fixture.box_x) < .12 and
+        abs(p.pose.position.y - fixture.box_y) > fixture.box_width / 2 + fixture.half_width
+        for p in plan.poses) for plan in fixture.plans[first_plan:]), timeout=.8)
+    replanned = time.monotonic()
+    print('PASS sudden obstacle: zero command %.3f s and detour %.3f s after observation' %
+          (stopped - appeared, replanned - appeared), flush=True)
+    fixture.until(lambda: fixture.safe.linear.x >= .20, timeout=16.)
+    resumed = time.monotonic()
+    fixture.until(result.done, timeout=55)
+    assert result.result().status == 4, (result.result(), fixture.x, fixture.y, fixture.yaw)
+    assert fixture.crossing_clearances and min(fixture.crossing_clearances) >= 0.
+    print('PASS obstacle inserted during active navigation: zero command %.3f s, '
+          'detour %.3f s, forward motion %.3f s, exact goal reached' %
+          (stopped - appeared, replanned - appeared, resumed - appeared), flush=True)
+
+
+def check_occupied_goal(fixture):
+    fixture.floor_z = -.37
+    fixture.box_x, fixture.box_y, fixture.box_width = 1.20, .017, .45
+    fixture.until(fixture.navigator.server_is_ready)
+    fixture.wait_active('bt_navigator')
+    fixture.until(lambda: fixture.first_box_scan is not None and fixture.costmap is not None)
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    goal.pose.pose.position.x = fixture.box_x
+    target = goal.pose.pose.position
+    def target_cost():
+        info = fixture.costmap.info
+        x = math.floor((target.x - info.origin.position.x) / info.resolution)
+        y = math.floor((target.y - info.origin.position.y) / info.resolution)
+        return fixture.costmap.data[y * info.width + x]
+
+    # Wait for the measured mark to reach the global grid; scan delivery and
+    # planning run asynchronously, especially when starting an isolated stack.
+    fixture.until(lambda: target_cost() >= 99, timeout=2.)
+    fixture.direct_scan_enabled = False
+    fixture.until(lambda: 0 <= target_cost() < 99, timeout=1.)
+    fixture.direct_scan_enabled = True
+    fixture.until(lambda: target_cost() >= 99, timeout=2.)
+    print('PASS scan-only inflation expires on a stalled scan and returns on a fresh hit', flush=True)
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    fixture.until(lambda: any(p.poses for p in fixture.plans), timeout=2.)
+    waiting = fixture.plans[-1].poses[-1].pose.position
+    assert abs(waiting.y - target.y) > .60
+    assert abs(math.hypot(waiting.x - target.x, waiting.y - target.y) - .72) < .01
+
+    # Advance odometry to the waiting pose and let FollowPath finish there.
+    # The NavigateToPose action must remain active for the exact original goal.
+    fixture.x, fixture.y = waiting.x, waiting.y
+    held_until = time.monotonic() + 1.0
+    fixture.until(lambda: time.monotonic() >= held_until)
+    assert not result.done(), 'Waiting pose incorrectly completed navigation'
+    assert fixture.safe.linear.x == 0. and fixture.safe.angular.z == 0.
+    first = len(fixture.plans)
+    fixture.box_x = None
+    fixture.until(lambda: any(p.poses and math.hypot(
+        p.poses[-1].pose.position.x - target.x, p.poses[-1].pose.position.y - target.y) < 1.e-4
+        for p in fixture.plans[first:]), timeout=2.)
+    fixture.until(lambda: 0 <= target_cost() < 99, timeout=1.)
+    fixture.x, fixture.y = target.x, target.y
+    fixture.until(result.done, timeout=3.)
+    assert result.result().status == 4
+    print('PASS occupied exact goal stages at the side, waits, then completes the original goal',
+          flush=True)
+
+
+def check_stable_arrival(fixture):
+    fixture.floor_z = -.37
+    fixture.wait_active('bt_navigator')
+    fixture.until(fixture.navigator.server_is_ready)
+
+    def navigate(x, y):
+        goal = NavigateToPose.Goal()
+        goal.pose = fixture.goal_pose()
+        goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
+        future = fixture.navigator.send_goal_async(goal)
+        fixture.until(future.done)
+        assert future.result().accepted
+        return future.result().get_result_async()
+
+    before = len(fixture.raw_history)
+    result = navigate(.09, 0.)
+    fixture.until(result.done, timeout=4.)
+    assert result.result().status == 4
+    assert all((v, w) == (0., 0.) for _, v, w in fixture.raw_history[before:])
+
+    fixture.simulate_motion = True
+    before = len(fixture.raw_history)
+    result = navigate(.42, .12)
+    fixture.until(result.done, timeout=9.)
+    assert result.result().status == 4, (fixture.x, fixture.y, fixture.yaw)
+    assert math.hypot(fixture.x - .42, fixture.y - .12) <= fixture.goal_tolerance
+    commands = fixture.raw_history[before:]
+    assert any(v >= .20 for _, v, _ in commands)
+    assert all(v > .15 or abs(w) < .10 for _, v, w in commands), commands
+    assert not any(w < -.10 for _, _, w in commands), commands
+    fixture.until(lambda: fixture.safe.linear.x == 0. and fixture.safe.angular.z == 0.)
+    print('PASS nearby arrival stays still inside tolerance and walks to an off-axis goal without pivots',
+          flush=True)
+
+
 def main():
     if os.environ.get('ROS_DOMAIN_ID') != '83' or os.environ.get('ROS_LOCALHOST_ONLY') != '1':
         raise SystemExit('Requires isolated ROS_DOMAIN_ID=83 and ROS_LOCALHOST_ONLY=1')
     os.environ['CYCLONEDDS_URI'] = (
         '<CycloneDDS><Domain Id="any"><General><AllowMulticast>false</AllowMulticast>'
-        '</General><Discovery><ParticipantIndex>auto</ParticipantIndex><Peers>'
+        '</General><Discovery><ParticipantIndex>auto</ParticipantIndex>'
+        '<MaxAutoParticipantIndex>40</MaxAutoParticipantIndex><Peers>'
         '<Peer Address="127.0.0.1"/></Peers></Discovery></Domain></CycloneDDS>')
     os.environ.setdefault('ROS_LOG_DIR', '/tmp/go2_obstacle_pipeline_logs')
     processes = []
     fixture = None
+    occupied_goal = '--occupied-goal' in sys.argv
+    direct_checks = {'--occupied-goal': check_occupied_goal, '--dynamic-detour': check_dynamic_detour,
+                     '--stable-arrival': check_stable_arrival}
+    direct_check = next((check for flag, check in direct_checks.items() if flag in sys.argv), None)
     try:
         prefix = get_package_prefix('go2_perception')
         collision_config = str(Path(get_package_share_directory('go2_lio_navigation')) /
                                'config/collision_monitor.yaml')
-        processes.append(subprocess.Popen([
-            str(Path(prefix) / 'lib/go2_perception/pointcloud_to_laserscan_node'),
-            '--ros-args', '-r', 'cloud_in:=/test/cloud', '-p', 'target_frame:=base_link',
-            '-r','obstacle_points:=/obstacles/deskewed',
-            '-r','ground_plane:=/perception/deskewed_ground_plane',
-            '-p','ground_pose_topic:=/odom',
-            '-p', 'ground_filter_enabled:=true', '-p', 'observed_free_space_only:=true',
-            '-p', 'use_best_effort:=false', '-p', 'queue_size:=1',
-            '-p', 'range_max:=5.5', '-p', 'range_min:=0.25',
-            '-p', 'angle_increment:=0.00698', '--log-level', 'warn']))
-        processes.append(subprocess.Popen([
-            str(Path(prefix) / 'lib/go2_perception/pointcloud_to_laserscan_node'),
-            '--ros-args', '-r', '__node:=safety_pointcloud_to_laserscan',
-            '-r', 'cloud_in:=/test/cloud_fast', '-r', 'scan:=/scan_safety',
-            '-p','ground_pose_topic:=/odom',
-            '-p', 'target_frame:=base_link', '-p', 'ground_filter_enabled:=true',
-            '-p', 'observed_free_space_only:=true', '-p', 'use_best_effort:=false',
-            '-p', 'queue_size:=1', '-p', 'range_max:=5.5', '-p', 'range_min:=0.25',
-            '-p', 'angle_increment:=0.00698', '--log-level', 'warn']))
+        if direct_check is None:
+            processes.append(subprocess.Popen([
+                str(Path(prefix) / 'lib/go2_perception/pointcloud_to_laserscan_node'),
+                '--ros-args', '-r', 'cloud_in:=/test/cloud', '-p', 'target_frame:=base_link',
+                '-r', 'obstacle_points:=/obstacles/deskewed',
+                '-r', 'ground_plane:=/perception/deskewed_ground_plane',
+                '-p', 'ground_pose_topic:=/odom',
+                '-p', 'ground_filter_enabled:=true', '-p', 'observed_free_space_only:=true',
+                '-p', 'use_best_effort:=false', '-p', 'queue_size:=1',
+                '-p', 'range_max:=5.5', '-p', 'range_min:=0.25',
+                '-p', 'angle_increment:=0.00698', '--log-level', 'warn']))
+            processes.append(subprocess.Popen([
+                str(Path(prefix) / 'lib/go2_perception/pointcloud_to_laserscan_node'),
+                '--ros-args', '-r', '__node:=safety_pointcloud_to_laserscan',
+                '-r', 'cloud_in:=/test/cloud_fast', '-r', 'scan:=/scan_safety',
+                '-p', 'ground_pose_topic:=/odom',
+                '-p', 'target_frame:=base_link', '-p', 'ground_filter_enabled:=true',
+                '-p', 'observed_free_space_only:=true', '-p', 'use_best_effort:=false',
+                '-p', 'queue_size:=1', '-p', 'range_max:=5.5', '-p', 'range_min:=0.25',
+                '-p', 'angle_increment:=0.00698', '--log-level', 'warn']))
         processes.append(subprocess.Popen([
             '/opt/ros/humble/lib/nav2_collision_monitor/collision_monitor',
             '--ros-args', '--params-file', collision_config, '--log-level', 'warn']))
@@ -359,9 +579,13 @@ def main():
             '/usr/bin/python3', str(gate_script),
             '--ros-args', '-p', 'memory_required:=false', '--log-level', 'warn']))
         rclpy.init()
-        fixture = Fixture()
+        fixture = Fixture(direct_sensors=direct_check is not None, remember_obstacles=not occupied_goal)
         fixture.lifecycle(Transition.TRANSITION_CONFIGURE)
         fixture.lifecycle(Transition.TRANSITION_ACTIVATE)
+        if direct_check is not None:
+            start_navigation(fixture, processes, use_composition=False)
+            direct_check(fixture)
+            return
         fixture.until(lambda: fixture.scan is not None)
         for height in [-0.78, -0.37]:
             fixture.floor_z = height
@@ -514,22 +738,7 @@ def main():
         print('PASS missing/stale footprint also blocks unchecked movement', flush=True)
         fixture.command_enabled = False
         fixture.enabled = True
-        with_memory='--current-scan-layer' in sys.argv
-        if with_memory:
-            # CurrentObstacleLayer is deployed with independent persistent
-            # memory. Exercise that full topology, including blind geometry
-            # during the simulated detour, rather than removing its memory.
-            health=fixture.create_publisher(Bool,'/lio/localization_valid',
-                QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
-            fixture.create_timer(.05,lambda:health.publish(Bool(data=True)))
-            memory_script=Path(get_package_prefix('go2_lio_navigation'))/'lib/go2_lio_navigation/obstacle_memory.py'
-            processes.append(subprocess.Popen(['/usr/bin/python3',str(memory_script),
-                '--ros-args','-p','raw_cloud_topic:=/test/cloud','-p','full_pose_topic:=/odom']))
-        nav_command=[
-            'ros2', 'launch', 'go2_navigation', 'go2_nav2.launch.py',
-            'mapping_mode:=true', 'lio_mode:=true',
-            'use_obstacle_memory:='+str(with_memory).lower(), 'log_level:=error']
-        processes.append(subprocess.Popen(nav_command,start_new_session=True))
+        start_navigation(fixture, processes)
         direct = fixture.plan()
         assert max(abs(p.pose.position.y) for p in direct.poses) < 0.2
         same_cell = fixture.goal_pose()
@@ -560,9 +769,8 @@ def main():
         deadline = time.monotonic()+.2
         fixture.until(lambda: time.monotonic() >= deadline)
         samples = fixture.raw_history[before:]
-        assert any(v > .1 and abs(w) < 1.e-6 for _, v, w in samples), samples
-        assert samples[-1][1:] == (0., 0.), samples
-        print('PASS strict goal checker owns the arrival stop; no independent pre-success zero pulse', flush=True)
+        assert samples and all((v, w) == (0., 0.) for _, v, w in samples), samples
+        print('PASS a goal already within the strict arrival radius needs no motion pulse', flush=True)
         fixture.box_width, fixture.box_y = 0.025, 0.04
         fixture.box_x = 1.8
         fixture.until(lambda: fixture.costmap is not None and
@@ -651,6 +859,7 @@ def main():
               'reached x=%.2f m, padded clearance %.2f m, stance clearance %.2f m, peak speed %.2f m/s' %
               (fixture.x, min(fixture.crossing_clearances), min(fixture.body_clearances),
                maximum_linear), flush=True)
+
     finally:
         if fixture is not None:
             fixture.destroy_node()

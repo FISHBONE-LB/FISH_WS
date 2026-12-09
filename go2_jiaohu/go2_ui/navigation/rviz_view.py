@@ -12,10 +12,15 @@ import yaml
 
 from PyQt5.QtCore import QProcess, QProcessEnvironment, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QGuiApplication
-from PyQt5.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PyQt5.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+LIVE_VOXEL_TOPIC = '/visualization/navigation_live_voxels'
+STRUCTURE_VOXEL_TOPIC = '/visualization/navigation_structure_voxels'
+LIVE_VOXEL_SIZE = .08
+STRUCTURE_VOXEL_SIZE = .08
+STRUCTURE_LOD_SIZES = (.08, .16, .32)
 # Qt 5 QMainWindow.saveState(): Tools toolbar visible, Navigation 2 dock hidden.
 # Use an explicit hidden state: RViz's collapse flag alone cannot hide a dock
 # during startup, before its parent window becomes visible.
@@ -27,10 +32,14 @@ EMBEDDED_WINDOW_STATE = (
 )
 
 
-def rviz_config_path() -> Path:
+def rviz_config_path(view_mode='overview', window_size=None) -> Path:
     source = PROJECT_ROOT / 'ros2_ws/install/go2_lio_navigation/share/go2_lio_navigation/config/lio_environment.rviz'
-    profile = build_ui_rviz_profile(yaml.safe_load(source.read_text()))
-    target = PROJECT_ROOT / 'log/ui_navigation/terrain_view.rviz'
+    profile = build_ui_rviz_profile(yaml.safe_load(source.read_text()), view_mode)
+    if window_size is not None:
+        width, height = window_size
+        profile['Window Geometry'].update({'Width': width, 'Height': height})
+    name = 'terrain_view.rviz' if view_mode == 'overview' else 'driving_view.rviz'
+    target = PROJECT_ROOT / 'log/ui_navigation' / name
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_suffix('.tmp')
     temporary.write_text(yaml.safe_dump(profile, sort_keys=False, allow_unicode=True))
@@ -38,19 +47,30 @@ def rviz_config_path() -> Path:
     return target
 
 
-def build_ui_rviz_profile(source: dict) -> dict:
-    """Adapt presentation without editing the navigation profile or its topics."""
+def build_ui_rviz_profile(source: dict, view_mode='overview') -> dict:
+    """Adapt the shared navigation profile for the embedded views."""
     profile = deepcopy(source)
     # GoalTool dispatches through the Nav2 panel's in-process signal handler.
     # Keep that panel loaded behind the hidden dock so map goals still work.
     profile['Panels'] = [panel for panel in profile.get('Panels', [])
                          if panel.get('Class') == 'nav2_rviz_plugins/Navigation 2']
     manager = profile['Visualization Manager']
+    # A loop-corrected SLAM trajectory is mapping state, not the remaining
+    # navigation route. Keep it out of every operator view.
+    for display in manager['Displays']:
+        if display['Class'] == 'rviz_default_plugins/Odometry':
+            display['Keep'] = 1
+        if display['Class'] == 'rviz_default_plugins/Path':
+            planned = display.get('Topic', {}).get('Value') == '/plan'
+            display.update({'Enabled': planned, 'Value': planned, 'Buffer Length': 1})
     manager['Global Options']['Background Color'] = '8; 12; 20'
-    view = manager['Views']['Current']
-    view.update({'Distance': 14.0, 'Target Frame': 'base_link',
-                 'Focal Point': {'X': 0.0, 'Y': 0.0, 'Z': -0.2},
-                 'Pitch': 1.18, 'Yaw': 1.57})
+    _configure_driving_view(manager, follow_robot=view_mode == 'follow')
+    if view_mode == 'overview':
+        # Selecting a goal from above changes the camera, not the map layers.
+        manager['Views']['Current'].update({
+            'Distance': 14.0, 'Target Frame': 'base_link',
+            'Focal Point': {'X': 0.0, 'Y': 0.0, 'Z': -0.2},
+            'Pitch': 1.55, 'Yaw': 1.57})
     profile['Window Geometry'] = {
         'Height': 720, 'Width': 1100, 'Hide Left Dock': True,
         'Hide Right Dock': True, 'X': 0, 'Y': 0,
@@ -58,6 +78,49 @@ def build_ui_rviz_profile(source: dict) -> dict:
         'Navigation 2': {'collapsed': False},
     }
     return profile
+
+
+def _configure_driving_view(manager, follow_robot):
+    controller = 'ThirdPersonFollower' if follow_robot else 'Orbit'
+    manager['Views']['Current'].update({
+        'Class': f'rviz_default_plugins/{controller}',
+        'Value': f'{controller} (rviz_default_plugins)',
+        'Target Frame': 'base_link' if follow_robot else 'map',
+        'Distance': 4.6 if follow_robot else 9., 'Pitch': .60 if follow_robot else .94,
+        'Yaw': 3.141593 if follow_robot else 2.45,
+        'Focal Point': {'X': .2, 'Y': 0., 'Z': -.12},
+    })
+    structure = next(d for d in manager['Displays']
+                     if d.get('Topic', {}).get('Value') == '/mapping/environment_cloud')
+    for display in manager['Displays']:
+        topic = display.get('Topic', {}).get('Value')
+        if display['Class'] == 'rviz_default_plugins/Grid':
+            display.update({'Enabled': True, 'Value': True, 'Cell Size': .5})
+        if topic in ('/mapping/environment_map', '/visualization/environment_terrain',
+                     '/traversability/terrain_surface', '/local_costmap/costmap',
+                     '/mapping/terrain_surface', '/global_costmap/costmap', '/scan'):
+            display.update({'Enabled': False, 'Value': False})
+        if topic == '/local_costmap/published_footprint':
+            display['Topic']['Value'] = '/safety/body_footprint'
+        if topic == '/local_costmap/costmap':
+            display['Alpha'] = .12
+    structure.update({
+        'Enabled': True, 'Value': True, 'Alpha': 1., 'Style': 'Boxes',
+        'Color Transformer': 'RGB8', 'Size (m)': STRUCTURE_VOXEL_SIZE,
+    })
+    structure['Topic']['Value'] = STRUCTURE_VOXEL_TOPIC
+    for suffix,size in zip(('_medium','_far'),STRUCTURE_LOD_SIZES[1:]):
+        distant=deepcopy(structure)
+        distant.update({'Name':'Historical Structure '+suffix,'Size (m)':size})
+        distant['Topic']['Value']=STRUCTURE_VOXEL_TOPIC+suffix
+        manager['Displays'].append(distant)
+    live = deepcopy(structure)
+    live.update({
+        'Name': 'Live LiDAR - Height', 'Alpha': 1., 'Size (m)': LIVE_VOXEL_SIZE,
+        'Decay Time': 0.0,
+    })
+    live['Topic'].update({'Value': LIVE_VOXEL_TOPIC, 'Durability Policy': 'Volatile'})
+    manager['Displays'].append(live)
 
 
 def rviz_style_path() -> Path:
@@ -192,6 +255,7 @@ class X11Windows:
 class RvizView(QWidget):
     log_message = pyqtSignal(str)
     expand_requested = pyqtSignal()
+    view_changed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -202,6 +266,7 @@ class RvizView(QWidget):
         self._x11 = None
         self._closing = False
         self._restart_requested = False
+        self.view_mode = 'drive'
         self._process = QProcess(self)
         self._process.setProcessChannelMode(QProcess.MergedChannels)
         self._process.readyReadStandardOutput.connect(self._read_output)
@@ -214,12 +279,15 @@ class RvizView(QWidget):
         self._layout.setContentsMargins(0, 0, 0, 0)
         toolbar = QHBoxLayout()
         self.toolbar = toolbar
-        badge = QLabel('实时地形 · 跟随机器狗')
-        badge.setStyleSheet('color:#7AA8C8; font-size:13px; border:none;')
-        toolbar.addWidget(badge)
+        self.view_selector = QComboBox()
+        self.view_selector.addItem('3D 固定地图', 'drive')
+        self.view_selector.addItem('俯视选点', 'overview')
+        self.view_selector.addItem('跟随机身', 'follow')
+        self.view_selector.currentIndexChanged.connect(self._change_view)
+        toolbar.addWidget(self.view_selector)
         toolbar.addStretch()
         reset = QPushButton('重置视角')
-        reset.setToolTip('恢复以机器狗为中心的默认视角，不影响导航任务')
+        reset.setToolTip('恢复当前视图的默认视角')
         reset.clicked.connect(self.reload_view)
         self.expand_button = QPushButton('展开地图')
         self.expand_button.clicked.connect(lambda _checked=False: self.expand_requested.emit())
@@ -234,18 +302,33 @@ class RvizView(QWidget):
         self.retry = QPushButton('重新加载 2.5D 地形视图')
         self.retry.clicked.connect(self.start)
         self._layout.addWidget(self.retry)
-        legend = QLabel('<span style="color:#5ABE91">● 可通行</span>　'
-                        '<span style="color:#EB6455">● 障碍</span>　'
-                        '<span style="color:#FFCD5A">━ 路径</span>　'
-                        '<span style="color:#41AAFF">▲ 机器狗</span>')
-        legend.setAlignment(Qt.AlignCenter)
-        legend.setStyleSheet('font-size:13px; border:none; padding:4px;')
-        self._layout.addWidget(legend)
+        self.legend = QLabel()
+        self.legend.setAlignment(Qt.AlignCenter)
+        self.legend.setStyleSheet('font-size:13px; border:none; padding:4px;')
+        self._layout.addWidget(self.legend)
+        self._update_legend()
+
+    def _change_view(self):
+        self.view_mode = self.view_selector.currentData()
+        self._update_legend()
+        self.view_changed.emit(self.view_mode)
+        if self._process.state() != QProcess.NotRunning:
+            self.reload_view()
+
+    def _update_legend(self):
+        layers = ('<span style="color:#3DB394">■ 地面</span>　'
+                  '<span style="color:#617E8E">■ 高度待确认</span>　'
+                  '<span style="color:#FAB54D">■ 低障碍</span>　'
+                  '<span style="color:#ED668C">■ 高处</span>　')
+        self.legend.setText(layers + '<span style="color:#FFCD5A">━ 路径</span>　'
+                            '<span style="color:#41AAFF">▲ 机器狗</span>')
 
     def set_expanded(self, expanded):
         self.expand_button.setText('恢复侧栏' if expanded else '展开地图')
 
     def reload_view(self):
+        if self._restart_requested:
+            return
         if self._process.state() == QProcess.NotRunning:
             self.start()
             return
@@ -284,7 +367,9 @@ class RvizView(QWidget):
         if QGuiApplication.platformName() != 'xcb':
             self._show_error('RViz 嵌入需要 X11。请用 QT_QPA_PLATFORM=xcb bash scripts/run_ui.sh 启动。')
             return
-        config = rviz_config_path()
+        chrome_height = self.toolbar.sizeHint().height() + self.legend.sizeHint().height()
+        window_size = (max(480, self.width()), max(320, self.height() - chrome_height))
+        config = rviz_config_path(self.view_mode, window_size)
         if not config.is_file():
             self._show_error(f'当前 RViz 配置不存在：{config}')
             return
@@ -301,7 +386,8 @@ class RvizView(QWidget):
         self._closing = False
         self._started_at = time.monotonic()
         self._candidate_window = None
-        self.message.setText('正在加载当前 2.5D 地形、障碍和导航路径…')
+        self.message.setText('正在加载 3D 地图…' if self.view_mode != 'overview' else '正在加载俯视地图…')
+        self.message.show()
         self.retry.hide()
         self._process.start('/opt/ros/humble/lib/rviz2/rviz2',
                             ['-d', str(config), '-style', 'Fusion', '-stylesheet', str(rviz_style_path()),

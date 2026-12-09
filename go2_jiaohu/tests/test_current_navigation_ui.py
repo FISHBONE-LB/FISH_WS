@@ -112,7 +112,6 @@ def test_embedded_profile_preserves_goal_dispatch_and_map_topics():
     original = deepcopy(source)
     adapted = build_ui_rviz_profile(source)
     assert source == original
-    assert adapted['Visualization Manager']['Displays'] == source['Visualization Manager']['Displays']
     assert adapted['Visualization Manager']['Tools'] == source['Visualization Manager']['Tools']
     assert [p['Class'] for p in adapted['Panels']] == ['nav2_rviz_plugins/Navigation 2']
     assert adapted['Window Geometry']['Hide Left Dock'] is True
@@ -120,6 +119,115 @@ def test_embedded_profile_preserves_goal_dispatch_and_map_topics():
     assert adapted['Window Geometry']['QMainWindow State']
     assert adapted['Visualization Manager']['Views']['Current']['Target Frame'] == 'base_link'
     assert rviz_style_path().is_file()
+
+    driving = build_ui_rviz_profile(source, 'drive')['Visualization Manager']
+    assert source == original
+    fixed = driving['Views']['Current']
+    assert fixed['Target Frame'] == 'map'
+    follow = build_ui_rviz_profile(source, 'follow')['Visualization Manager']['Views']['Current']
+    assert follow['Class'] == 'rviz_default_plugins/ThirdPersonFollower'
+    assert follow['Target Frame'] == 'base_link'
+    assert driving['Tools'] == adapted['Visualization Manager']['Tools']
+    by_topic = {d.get('Topic', {}).get('Value'): d for d in driving['Displays']}
+    live = by_topic['/visualization/navigation_live_voxels']
+    assert live['Style'] == 'Boxes' and live['Color Transformer'] == 'RGB8'
+    assert live['Decay Time'] == 0  # Rolling snapshot replaces, rather than stacks, scans.
+    assert by_topic['/visualization/navigation_structure_voxels']['Decay Time'] == 0
+    assert not by_topic['/mapping/environment_map']['Enabled']
+    assert not by_topic['/traversability/terrain_surface']['Enabled']
+    assert '/visualization/navigation_ground_surface' not in by_topic
+    assert by_topic['/visualization/navigation_structure_voxels']['Style'] == 'Boxes'
+    assert not any(d.get('Enabled') and d.get('Style') == 'Flat Squares' for d in driving['Displays'])
+    assert by_topic['/safety/body_footprint']['Enabled']
+    assert not by_topic['/local_costmap/costmap']['Enabled']
+    for mode in ('drive', 'follow', 'overview'):
+        displays = build_ui_rviz_profile(source, mode)['Visualization Manager']['Displays']
+        paths = [d for d in displays if d['Class'] == 'rviz_default_plugins/Path' and d['Enabled']]
+        assert [d['Topic']['Value'] for d in paths] == ['/plan']
+        assert paths[0]['Buffer Length'] == 1
+        assert all(d['Keep'] == 1 for d in displays if d['Class'] == 'rviz_default_plugins/Odometry')
+        clouds = [d['Topic']['Value'] for d in displays
+                  if d['Class'] == 'rviz_default_plugins/PointCloud2' and d['Enabled']]
+        assert clouds == ['/visualization/navigation_structure_voxels',
+                          '/visualization/navigation_structure_voxels_medium',
+                          '/visualization/navigation_structure_voxels_far',
+                          '/visualization/navigation_live_voxels']
+        assert not any(d['Enabled'] for d in displays if d['Class'] == 'rviz_default_plugins/Map')
+
+
+def test_structure_does_not_republish_voxels_when_only_the_stamp_changes():
+    from std_msgs.msg import Header
+    from sensor_msgs_py.point_cloud2 import create_cloud_xyz32, read_points
+
+    worker = RosNavigationWorker()
+    worker._structure_cloud = None
+    published = []
+    worker._structure_cloud_pub = SimpleNamespace(publish=published.append)
+    points = [(0., 0., -.35), (0., .2, -.35), (.22, 0., -.15), (.22, 0., .50)]
+    for stamp in (1, 2):
+        header = Header(frame_id='map')
+        header.stamp.sec = stamp
+        worker._on_driving_structure(create_cloud_xyz32(header, points))
+    assert len(published) == 1
+    colors = read_points(published[0], field_names=('rgb',))['rgb']
+    assert len(set(colors)) == 3
+
+
+def test_3d_structure_flattens_display_floor_and_preserves_obstacle_height():
+    from sensor_msgs.msg import PointField
+    from sensor_msgs_py.point_cloud2 import create_cloud, read_points
+    from std_msgs.msg import Header
+    from go2_ui.navigation.rviz_view import STRUCTURE_VOXEL_SIZE
+
+    worker = RosNavigationWorker()
+    worker._structure_cloud = None
+    published = []
+    worker._structure_cloud_pub = SimpleNamespace(publish=published.append)
+    fields = [PointField(name=name, offset=i*4, datatype=PointField.FLOAT32, count=1)
+              for i, name in enumerate(('x', 'y', 'z', 'height_above_ground'))]
+    points = [(0., 0., -.35, 0.), (.24, 0., -.20, 0.), (.24, 0., -.14, .06), (.24, 0., .0, .20)]
+    worker._on_driving_structure(create_cloud(Header(frame_id='map'), fields, points))
+    data = read_points(published[0])
+    # The two measured floor bands share a visual datum; the obstacle remains
+    # 20 cm above it. Metric input is retained for navigation and export.
+    assert sorted(data['z']+STRUCTURE_VOXEL_SIZE/2) == pytest.approx([-.275, -.275, -.075])
+    assert len(set(data['rgb'])) == 2
+
+
+def test_standalone_driving_view_uses_ui_voxel_sizes_and_drops_unmatched_ground():
+    import yaml
+    from geometry_msgs.msg import PoseStamped, Transform
+    from go2_navigation.driving_cloud import live_scan_stamp, live_voxels
+    from go2_ui.navigation.rviz_view import LIVE_VOXEL_SIZE, PROJECT_ROOT, STRUCTURE_VOXEL_SIZE
+    from rclpy.time import Time
+    from sensor_msgs_py.point_cloud2 import create_cloud_xyz32, read_points
+    from std_msgs.msg import Header
+
+    profile = PROJECT_ROOT / 'ros2_ws/src/go2_lio_navigation/config/lio_environment_3d.rviz'
+    displays = yaml.safe_load(profile.read_text())['Visualization Manager']['Displays']
+    topics = {d.get('Topic', {}).get('Value'): d for d in displays}
+    for name, size in (('structure', STRUCTURE_VOXEL_SIZE), ('live', LIVE_VOXEL_SIZE)):
+        layer = topics[f'/visualization/standalone_{name}_voxels']
+        assert (layer['Color Transformer'], layer['Style'], layer['Size (m)']) == ('RGB8', 'Boxes', size)
+    assert '/obstacles/deskewed' not in topics
+    assert '/visualization/standalone_ground_surface' not in topics
+    assert not topics['/traversability/terrain_surface']['Enabled']
+
+    stamp = Time(seconds=1)
+    header = Header(stamp=stamp.to_msg(), frame_id='base_link_3d')
+    raw = create_cloud_xyz32(header, [(1., 0., .006), (1., 0., .15), (4., 0., .15)])
+    ground = PoseStamped(header=header)
+    ground.pose.orientation.w = 1.
+    now = Time.from_msg(header.stamp)
+    assert live_scan_stamp(raw, None, now) == (None, False)
+    assert live_scan_stamp(raw, ground, now) == (now, False)
+    transform = Transform()
+    transform.rotation.w = 1.
+    transform.translation.z = .20
+    output = live_voxels(raw, ground, transform)
+    assert output.header.frame_id == 'odom_lio' and output.width == 2
+    assert max(read_points(output)['x']) > 3.9  # Keep the L1's surrounding view to 6 m.
+    assert read_points(output)['z'][0] + LIVE_VOXEL_SIZE / 2 == pytest.approx(.35)
 
 
 def test_map_window_layout_hides_loaded_nav2_panel(dashboard):
@@ -152,9 +260,26 @@ def test_expanded_map_keeps_emergency_stop_and_sends_no_commands(dashboard, monk
     window.switch_page(1)
     app.processEvents()
     page = window.navigation_page
+    assert page._camera_timer.isActive()
+    from PyQt5.QtGui import QPixmap
+    frame = QPixmap(160, 90)
+    frame.fill(Qt.darkCyan)
+    page._camera_preview = lambda: (frame, 'Go2 前置相机')
+    page._update_camera_preview()
+    assert not page.camera_picture.pixmap().isNull()
+    assert page.camera_source.text() == 'Go2 前置相机'
+    page._camera_preview = lambda: (None, '相机断流')
+    page._update_camera_preview()
+    assert page.camera_picture.text() == '等待新画面'
+    page.rviz_view.view_selector.setCurrentIndex(1)
+    assert not page._camera_timer.isActive()
+    assert page.camera_frame.isHidden()
+    page.rviz_view.view_selector.setCurrentIndex(0)
+    assert page._camera_timer.isActive()
     QTest.mouseClick(page.rviz_view.expand_button, Qt.LeftButton)
     app.processEvents()
     assert page.side_column.isHidden()
+    assert not page._camera_timer.isActive()
     assert page.emergency_stop_button.isVisible()
     assert page.rviz_view.expand_button.text() == '恢复侧栏'
     QTest.mouseClick(page.rviz_view.expand_button, Qt.LeftButton)

@@ -31,7 +31,7 @@ def test_navigation_reacts_to_fresh_obstacles_and_ignores_goal_heading():
     for name, costmap in (("local_costmap", local), ("global_costmap", global_map)):
         assert costmap["denoise_layer"]["minimal_group_size"] == 1
         assert 0 < costmap["inflation_layer"]["inflation_radius"] <= 0.30
-        assert f"'{name}.{name}.ros__parameters.obstacle_layer.scan.observation_persistence': '0.25'" in launch
+        assert f"'{name}.{name}.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0'" in launch
     assert "go2_navigation::CurrentObstacleLayer" in launch
 
 
@@ -87,12 +87,20 @@ def test_global_path_replans_to_the_latest_goal_without_clearing_obstacles():
         / "ros2_ws/src/go2_navigation/config/navigate_w_replanning_and_recovery.xml"
     )
     planner = tree.find(".//RateController")
-    assert float(planner.attrib["hz"]) == 2.0
+    assert float(planner.attrib["hz"]) == 5.0
+    assert tree.find('.//IsPathValid') is not None
+    assert float(tree.find('.//PathExpiringTimer').attrib['seconds']) == 3.0
     latest = planner.find(".//LatestGoalPose")
     compute = planner.find(".//ComputePathToPose")
     assert latest.attrib["output"] == compute.attrib["goal"]
-    recovery = tree.find(".//ReactiveFallback")
-    assert [node.tag for node in recovery] == ["GoalUpdated", "Wait"]
+    recovery = tree.find(".//ReactiveFallback[@name='ControllerRecovery']")
+    assert [node.tag for node in recovery] == ["GoalUpdated", "RoundRobin"]
+    turns = recovery.findall('.//Spin')
+    assert [float(n.attrib['spin_dist']) for n in turns] == [3.14159265, -3.14159265]
+    assert all(float(n.attrib['time_allowance']) == 12.0 for n in turns)
+    assert tree.find('.//ClearEntireCostmap') is None
+    outer = tree.find(".//ReactiveFallback[@name='RecoveryFallback']")
+    assert [node.tag for node in outer] == ['GoalUpdated', 'Wait']
 
 
 def test_navigation_requires_the_exact_goal_and_lio_uses_its_exact_goal_plugin():
@@ -131,7 +139,11 @@ def test_terrain_profiles_remain_available_for_navigation_tuning():
     package_root = WORKSPACE / "ros2_ws/src/go2_navigation"
     sys.path.insert(0, str(package_root))
     try:
-        from go2_navigation.terrain_profiles import resolve_cloud_min_height
+        from go2_navigation.terrain_profiles import outdoor_nav2_rewrites, resolve_cloud_min_height
+
+        # A legacy terrain selection must not silently change motion or grid budgets.
+        overrides = outdoor_nav2_rewrites()
+        assert not any('FollowPath.' in key or 'costmap.' in key for key in overrides)
 
         assert resolve_cloud_min_height("indoor") == "0.02"
         assert resolve_cloud_min_height("outdoor") == "0.02"

@@ -35,7 +35,9 @@ def main():
     os.environ.setdefault('ROS_LOG_DIR', '/tmp/go2_loop_isolated_logs')
     rclpy.init()
     workspace = Path(__file__).resolve().parents[3]
-    binary = workspace / 'build/go2_lio_navigation/scan_context_loop_closure'
+    # Exercise the installed executable selected by production launch, including
+    # builds installed from build_fluency rather than an older build directory.
+    binary = workspace / 'install/go2_lio_navigation/lib/go2_lio_navigation/scan_context_loop_closure'
     launch_args = [
         str(binary), '--ros-args', '-p', 'odom_topic:=/loop_test/odom',
         '-p', 'cloud_topic:=/loop_test/cloud', '-p', 'map_frame:=loop_test_map',
@@ -146,6 +148,14 @@ def main():
                   f'map correction {correction:.3f} m', flush=True)
         gaps = np.diff(state['tf_times'])
         assert len(gaps) > 5 and gaps.max() < .30, gaps.tolist()
+        # Attach after the entire route, without sending another measurement.
+        # Unsubscribed historical-map work is deferred, then served on demand.
+        node.create_subscription(PointCloud2, '/loop_closure/global_map',
+                                 lambda m: state.update(global_map=m), durable)
+        until(lambda: state.get('global_map') is not None, seconds=3)
+        assert state['global_map'].header.frame_id == 'loop_test_map'
+        assert state['global_map'].width > 100
+        print('PASS late global-map subscriber receives corrected geometry while stationary', flush=True)
         print(f'{len(state["accepted"])} accepted loops; max TF gap {gaps.max():.3f} s', flush=True)
         print('\n'.join(state['accepted']), flush=True)
     finally:

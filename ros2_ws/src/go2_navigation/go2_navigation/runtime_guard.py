@@ -116,3 +116,33 @@ def acquire_navigation_lock():
         if not valid:
             raise RuntimeError('Nav2 lock is owned by another session; reload identity rejected')
     acquire_process_lock('nav2_reload')
+
+
+def spin_with_signals(node):
+    """Drain a single-process executor before closing its ROS context.
+
+    Call after rclpy.init(signal_handler_options=SignalHandlerOptions.NO).
+    Raising KeyboardInterrupt inside Humble's pybind message conversion can
+    emerge as an unrelated RuntimeError. Signal handlers only request exit;
+    real runtime errors still propagate to the owning launch.
+    """
+    import signal
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+    stopping = False
+
+    def request_stop(signum, frame):
+        nonlocal stopping
+        stopping = True
+
+    previous = {sig:signal.signal(sig,request_stop) for sig in (signal.SIGINT,signal.SIGTERM)}
+    try:
+        while not stopping and node.context.ok():
+            rclpy.spin_once(node,timeout_sec=.10)
+    except (KeyboardInterrupt,ExternalShutdownException):
+        pass
+    except RuntimeError:
+        if not stopping and node.context.ok():
+            raise
+    finally:
+        for sig,handler in previous.items():signal.signal(sig,handler)

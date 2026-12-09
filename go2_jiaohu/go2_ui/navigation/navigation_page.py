@@ -238,9 +238,13 @@ class MapCanvas(QWidget):
 
 
 class NavigationPage(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, camera_preview=None):
         super().__init__(parent)
         self.setStyleSheet("background: transparent;")
+        self._camera_preview = camera_preview
+        self._camera_timer = QTimer(self)
+        self._camera_timer.setInterval(100)
+        self._camera_timer.timeout.connect(self._update_camera_preview)
         self._launch_process = QProcess(self)
         self._launch_process.setProcessChannelMode(QProcess.MergedChannels)
         self._launch_process.readyReadStandardOutput.connect(self._read_launch_output)
@@ -287,7 +291,7 @@ class NavigationPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(15)
 
-        map_frame = NeonFrame("2.5D 地形导航")
+        map_frame = NeonFrame("雷达导航")
         map_frame.title_label.setAlignment(Qt.AlignCenter)
         map_frame.title_label.setStyleSheet(
             "background: transparent; border: none; font-size: 20px;"
@@ -295,6 +299,7 @@ class NavigationPage(QWidget):
         self.rviz_view = RvizView()
         self.rviz_view.log_message.connect(self._append_log)
         self.rviz_view.expand_requested.connect(self._toggle_map_expanded)
+        self.rviz_view.view_changed.connect(self._sync_camera_preview)
         map_frame.layout.addWidget(self.rviz_view, 1)
         root.addWidget(map_frame, 1)
 
@@ -328,6 +333,22 @@ class NavigationPage(QWidget):
         status_frame.layout.addWidget(self.pose_label)
         status_frame.layout.addWidget(self.feedback_label)
         side_layout.addWidget(status_frame)
+
+        self.camera_frame = NeonFrame('相机')
+        self.camera_picture = QLabel('等待相机画面')
+        self.camera_picture.setProperty('role', 'hint')
+        self.camera_picture.setAlignment(Qt.AlignCenter)
+        self.camera_picture.setFixedHeight(134)
+        self.camera_picture.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.camera_picture.setStyleSheet('background:#08121D; border-radius:5px;')
+        self.camera_source = QLabel()
+        self.camera_source.setAlignment(Qt.AlignCenter)
+        self.camera_source.setWordWrap(True)
+        self.camera_source.setProperty('role', 'hint')
+        self.camera_frame.layout.addWidget(self.camera_picture)
+        self.camera_frame.layout.addWidget(self.camera_source)
+        side_layout.addWidget(self.camera_frame)
+        self.camera_frame.hide()
 
         launch_frame = NeonFrame("运行模式")
         self.mode_combo = QComboBox()
@@ -441,6 +462,26 @@ class NavigationPage(QWidget):
             stop.setMaximumWidth(16777215)
         self.side_column.setVisible(not self._map_expanded)
         self.rviz_view.set_expanded(self._map_expanded)
+        self._sync_camera_preview()
+
+    def _sync_camera_preview(self):
+        visible = (self._camera_preview is not None and self._active and
+                   not self._navigation_closed and not self._shutting_down and
+                   not self._map_expanded and self.rviz_view.view_mode != 'overview')
+        self.camera_frame.setVisible(visible)
+        if visible and not self._camera_timer.isActive():
+            self._camera_timer.start()
+        elif not visible:
+            self._camera_timer.stop()
+
+    def _update_camera_preview(self):
+        image, source = self._camera_preview()
+        self.camera_source.setText(source)
+        if image is None:
+            self.camera_picture.setText('等待新画面')
+        else:
+            self.camera_picture.setPixmap(image.scaled(
+                self.camera_picture.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def resizeEvent(self, event) -> None:
         if hasattr(self, 'side_column'):
@@ -560,6 +601,7 @@ class NavigationPage(QWidget):
                 return False
             self._navigation_closed = False
             self._stop_requested = False
+            self._sync_camera_preview()
         self._ensure_bridge()
         return True
 
@@ -681,6 +723,7 @@ class NavigationPage(QWidget):
             self.worker.stop()
             self.rviz_view.shutdown()
             self._terrain_display_process.terminate()
+        self._sync_camera_preview()
         self._set_status(self._navigation_state, message)
         self._append_log(message)
         self._sync_controls()
@@ -833,6 +876,7 @@ class NavigationPage(QWidget):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._camera_timer.stop()
         if self._close_process.state() != QProcess.NotRunning:
             # Let the already requested shutdown finish even when the window closes.
             self._close_process.waitForFinished(22000)
@@ -850,6 +894,7 @@ class NavigationPage(QWidget):
 
     def activate(self) -> bool:
         self._active = True
+        self._sync_camera_preview()
         if self._navigation_closed or self._control_pending == 'close':
             return True
         self._ensure_bridge()
@@ -861,6 +906,7 @@ class NavigationPage(QWidget):
     def deactivate(self) -> None:
         """Hide the display without cancelling or stopping external navigation."""
         self._active = False
+        self._sync_camera_preview()
         self._autostart_timer.stop()
 
     def cancel_navigation(self) -> None:

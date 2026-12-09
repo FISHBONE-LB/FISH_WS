@@ -43,13 +43,14 @@ def arc_collision_time(points, vx, vy, wz, front, half_width, horizon, closing_o
     Only forward-corridor returns are extrapolated towards the robot; other
     returns remain static. This does not identify or track individual people.
     """
-    rates = [closing_other]*len(points) if point_closing is None else point_closing
-    radius = math.hypot(front, half_width)+(math.hypot(vx, vy)+max(rates,default=0.))*horizon
     cloud = np.asarray(points, dtype=float).reshape(-1, 2)
-    rates = np.asarray(rates, dtype=float)
+    rates = (np.full(len(cloud),closing_other,dtype=float) if point_closing is None
+             else np.asarray(point_closing,dtype=float))
+    fastest=float(np.max(rates)) if len(rates) else 0.
+    radius = math.hypot(front, half_width)+(math.hypot(vx, vy)+fastest)*horizon
     count = min(len(cloud), len(rates))
     cloud, rates = cloud[:count], rates[:count]
-    nearby = np.hypot(cloud[:, 0], cloud[:, 1]) <= radius
+    nearby = np.sum(cloud*cloud,axis=1) <= radius*radius
     cloud, rates = cloud[nearby], rates[nearby]
     if not len(cloud):return math.inf
     steps = max(1, math.ceil(horizon/.04), math.ceil(abs(wz)*horizon/.025))

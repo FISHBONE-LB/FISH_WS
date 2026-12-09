@@ -105,6 +105,7 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr ground_mirror_;
   bool observed_free_space_only_;
   double ground_clearance_;
+  double self_filter_front_x_;
   double obstacle_height_;
   GroundPlane ground_;
   GroundTracker ground_tracker_;
@@ -112,6 +113,7 @@ private:
   double min_height_, max_height_, angle_min_, angle_max_, angle_increment_, scan_time_, range_min_,
     range_max_;
   double point_spread_radius_, max_fill_range_difference_;
+  bool height_in_intensities_{false};
   int max_spread_bins_, max_fill_gap_bins_;
   double tf_buffer_duration_;
   bool use_best_effort_;

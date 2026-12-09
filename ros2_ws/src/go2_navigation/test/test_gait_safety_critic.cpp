@@ -203,6 +203,90 @@ TEST(ExecutionAvoidance, SoftApproachKeepsUsableGaitButPreservesHardStops)
   EXPECT_FALSE(context.allows(.26, 0., 0.));
 }
 
+TEST(ExecutionAvoidance, FactoryNearReturnIsCheckedBeforeSelectingWalkingAndPivotCommands)
+{
+  go2_navigation::ExecutionContext context;
+  context.enabled=context.ready=true;
+  context.half_length=.38;context.half_width=.175;context.scan_age=.12;context.native_age=.20;
+  // Filtered scan/memory can omit this raw native return, while the independent
+  // factory guard still checks it with its additional 1 cm measurement margin.
+  context.native={{.40,.15}};
+  EXPECT_FALSE(context.allows(.24,0.,0.));
+  EXPECT_FALSE(context.allows(0.,0.,-.65));
+  EXPECT_TRUE(context.allows(0.,0.,.65));
+  EXPECT_TRUE(context.pivot_clear(.30));
+  EXPECT_FALSE(context.pivot_clear(3.141592653589793));
+  EXPECT_FALSE(context.pivot_clear(-3.141592653589793));
+  context.native.clear();
+  EXPECT_TRUE(context.allows(.24,0.,0.));
+}
+
+TEST(ExecutionAvoidance, NativeConstraintSnapshotRetainsEvidenceAgeAndClosesOnInvalidOrStaleData)
+{
+  const char * domain=std::getenv("ROS_DOMAIN_ID");
+  const char * local=std::getenv("ROS_LOCALHOST_ONLY");
+  if (!domain || std::string(domain)!="90" || !local || std::string(local)!="1") {
+    GTEST_SKIP()<<"Requires isolated localhost domain 90";
+  }
+  if (!rclcpp::ok()) {rclcpp::init(0,nullptr);}
+  auto node=std::make_shared<nav2_util::LifecycleNode>("native_constraints_test");
+  node->declare_parameter("FollowPath.execution_safety.enabled",true);
+  node->declare_parameter("FollowPath.execution_safety.body_front",.38);
+  node->declare_parameter("FollowPath.execution_safety.body_rear",.38);
+  node->declare_parameter("FollowPath.execution_safety.body_half_width",.175);
+  node->declare_parameter("FollowPath.execution_safety.unitree_constraints_required",true);
+  go2_navigation::ExecutionSafety safety(node,"FollowPath","base_link");
+  const auto qos=rclcpp::SensorDataQoS().keep_last(1);
+  auto raw=node->create_publisher<sensor_msgs::msg::LaserScan>("/scan_safety",qos);
+  auto memory=node->create_publisher<sensor_msgs::msg::PointCloud2>("/safety/remembered_obstacles",qos);
+  auto native=node->create_publisher<sensor_msgs::msg::PointCloud2>("/safety/native_near_constraints",qos);
+  raw->on_activate();memory->on_activate();native->on_activate();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  auto publish=[&](std::string frame,bool occupied,double evidence,double lag=0.) {
+      for (int i=0;i<35;++i) {
+        sensor_msgs::msg::LaserScan scan;
+        scan.header.frame_id="base_link";scan.header.stamp=node->now();
+        scan.range_min=.1;scan.range_max=5.;raw->publish(scan);
+        sensor_msgs::msg::PointCloud2 cloud;
+        cloud.header.frame_id="odom";cloud.header.stamp=node->now();
+        cloud.height=1;cloud.point_step=8;cloud.fields.resize(2);
+        for (int j=0;j<2;++j) {
+          cloud.fields[j].name=j==0?"x":"y";cloud.fields[j].offset=j*4;
+          cloud.fields[j].datatype=7;cloud.fields[j].count=1;
+        }
+        memory->publish(cloud);
+        cloud.header.frame_id=frame;
+        cloud.header.stamp=node->now()-rclcpp::Duration::from_seconds(lag);
+        cloud.point_step=12;cloud.width=occupied?1:0;cloud.row_step=cloud.width*12;
+        cloud.fields.resize(3);cloud.fields[2].name="evidence_age";
+        cloud.fields[2].offset=8;cloud.fields[2].datatype=7;cloud.fields[2].count=1;
+        if (occupied) {
+          const float data[3]={.40F,.18F,static_cast<float>(evidence)};
+          cloud.data.resize(12);std::memcpy(cloud.data.data(),data,12);
+        }
+        native->publish(cloud);executor.spin_some();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    };
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).ready);
+  publish("odom",true,.08);
+  auto context=safety.snapshot("odom",0.,0.,0.);
+  ASSERT_TRUE(context.ready);ASSERT_EQ(context.native.size(),1U);
+  EXPECT_GE(context.native_age,.18);
+  EXPECT_FALSE(context.allows(.24,0.,0.));
+  EXPECT_TRUE(context.allows(0.,0.,-.65));
+  publish("odom",false,0.);
+  EXPECT_TRUE(safety.snapshot("odom",0.,0.,0.).allows(.24,0.,0.));
+  publish("unavailable",false,0.);
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).ready);
+  publish("odom",true,.50);
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).ready);
+  publish("odom",false,0.,.30);
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).ready);
+  executor.remove_node(node->get_node_base_interface());
+}
+
 TEST(ExecutionAvoidance, AvoidsEnteringTheRawInterlockWhileAllowingAnAwayArc)
 {
   go2_navigation::ExecutionContext context;
@@ -222,4 +306,29 @@ TEST(ExecutionAvoidance, AvoidsEnteringTheRawInterlockWhileAllowingAnAwayArc)
   // height band. It must not disqualify a safe turn away from the obstacle.
   context.raw = context.points = {{.42, .17}};
   EXPECT_TRUE(context.allows(0., 0., -.60));
+}
+
+TEST(ExecutionAvoidance, RemovesOnlyPointsOutsideEveryAllowedCommandSweep)
+{
+  go2_navigation::ExecutionContext context;
+  context.enabled = context.ready = true;
+  context.half_length = .38;
+  context.half_width = .175;
+  context.scan_age = .30;
+  context.near_guard_start = .14;
+  context.near_guard_end = .43;
+  context.near_guard_half_width = .205;
+  context.raw = {{.92, .0}, {3., 0.}};
+  context.memory = {{-.36, .20}, {-2.5, 0.}};
+  context.points = {{.92, 0.}, {-.36, .20}, {3., 0.}, {-2.5, 0.}};
+  auto nearby = context;
+  nearby.discard_points_outside_command_horizon(.65, 1.4);
+  ASSERT_EQ(nearby.points.size(), 2u);
+  ASSERT_EQ(nearby.raw.size(), 1u);
+  ASSERT_EQ(nearby.memory.size(), 1u);
+  for (double speed : {0., .22, .45, .65}) {
+    for (double yaw : {-1.4, -.60, 0., .60, 1.4}) {
+      EXPECT_EQ(nearby.allows(speed, 0., yaw), context.allows(speed, 0., yaw));
+    }
+  }
 }

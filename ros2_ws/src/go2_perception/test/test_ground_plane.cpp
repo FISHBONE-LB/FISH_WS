@@ -6,6 +6,17 @@ using pointcloud_to_laserscan::estimate_ground;
 using pointcloud_to_laserscan::GroundPlane;
 using pointcloud_to_laserscan::GroundTracker;
 
+TEST(ScanProjection, NativeFrontSelfMaskRetainsActualFrontAndSideObstacles)
+{
+  using pointcloud_to_laserscan::own_body_return;
+  EXPECT_FALSE(own_body_return(.25,0.,.19));  // Old HAP boundary.
+  EXPECT_TRUE(own_body_return(.25,0.,.3321600512));
+  EXPECT_FALSE(own_body_return(.36,0.,.3321600512));
+  EXPECT_FALSE(own_body_return(.25,.18,.3321600512));
+  EXPECT_FALSE(own_body_return(.25,-.18,.3321600512));
+  EXPECT_TRUE(own_body_return(-.2,.23,.3321600512));
+}
+
 TEST(ScanProjection, FullPoseObstacleAndPlanarScanAgreeDuringBodyTilt)
 {
   for (double yaw : {-.7,0.,1.2}) {

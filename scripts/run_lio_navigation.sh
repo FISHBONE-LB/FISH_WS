@@ -33,12 +33,13 @@ fi
 # appears active and publishes velocity commands.
 exec ros2 launch go2_lio_navigation go2_lio_navigation.launch.py \
   use_rviz:=true \
+  rviz_config:="${GO2_HUMBLE_PROJECT_ROOT}/ros2_ws/src/go2_lio_navigation/config/lio_environment_3d.rviz" \
   enable_go2_base:=true \
   enable_loop_closure:=true \
   enable_perception:=true \
   enable_terrain:=true \
   enable_nav2:=true \
-  nav2_use_composition:=true \
+  nav2_use_composition:=false \
   controller_mode:=dwb \
   terrain_mode:=indoor \
   "$@"

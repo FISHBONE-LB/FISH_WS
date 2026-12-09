@@ -193,6 +193,7 @@ def launch_stack(context):
         "cmd_vel_topic": "/cmd_vel_guarded",
         # Match the checked controller/smoother yaw limit end to end.
         "max_angular_command": "1.4",
+        "max_linear_command": "0.80",
         "localization_guard_enabled": "true",
         "localization_valid_topic": "/lio/localization_valid",
     }, condition=IfCondition(LaunchConfiguration("enable_go2_base")))
@@ -293,7 +294,9 @@ def launch_stack(context):
         output="screen",
         condition=IfCondition(LaunchConfiguration("enable_environment_mapping")),
         parameters=[environment_config, {"use_sim_time": use_sim_time,
-                                          "sensor_frame": sensor_frame}],
+                                          "sensor_frame": sensor_frame,
+                                          "reference_self_filter": True,
+                                          "self_filter_front_x": float(TRANSLATION[0])+.05 if unitree else .19}],
         additional_env={"OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"},
     )
 
@@ -315,6 +318,7 @@ def launch_stack(context):
         "projection_cloud_topic": "/cloud_registered_body",
         "accumulation_frames": "1",
         "ground_filter_enabled": "true",
+        "self_filter_front_x": str(float(TRANSLATION[0])+.05) if unitree else "0.19",
         "require_ground_for_scan": "true",
         "observed_free_space_only": "true",
         "cloud_min_height": LaunchConfiguration("cloud_min_height"),
@@ -343,6 +347,7 @@ def launch_stack(context):
         "enable_accumulation": "false",
         "use_best_effort": "true",
         "ground_filter_enabled": "true",
+        "self_filter_front_x": str(float(TRANSLATION[0])+.05) if unitree else "0.19",
         "require_ground_for_scan": "true",
         "observed_free_space_only": "true",
         "scan_period": scan_period,
@@ -354,6 +359,7 @@ def launch_stack(context):
         "mapping_mode": "true",
         "terrain_mode": LaunchConfiguration("terrain_mode"),
         "lio_mode": "true",
+        "lidar_source": source,
         "sensor_x": sensor_x,
         "controller_mode": LaunchConfiguration("controller_mode"),
         "use_composition": LaunchConfiguration("nav2_use_composition"),
@@ -402,7 +408,7 @@ def launch_stack(context):
         package="go2_lio_navigation", executable="environment_terrain_display.py",
         name="environment_terrain_display", output="screen",
         condition=IfCondition(LaunchConfiguration("use_rviz")),
-        parameters=[{"use_sim_time": use_sim_time, "display_resolution": .175}],
+        parameters=[{"use_sim_time": use_sim_time}],
     )
     def localization_exited(event,context):
         if context.is_shutdown:return []
@@ -452,8 +458,8 @@ def generate_launch_description():
             "controller_mode", default_value="dwb", choices=["dwb", "mppi"]),
         DeclareLaunchArgument("nav2_log_level", default_value="warn"),
         DeclareLaunchArgument(
-            "nav2_use_composition", default_value="true",
-            description="Compose Nav2 to reduce DDS participants and scheduling load; false uses standalone servers"),
+            "nav2_use_composition", default_value="false",
+            description="Standalone Nav2 avoids the observed Humble component-container shutdown crash; true opts into composition"),
         DeclareLaunchArgument(
             "terrain_mode", default_value="indoor",
             choices=["indoor", "outdoor", "gravel"]),

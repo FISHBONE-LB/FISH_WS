@@ -69,7 +69,7 @@ Visualization Manager:
     Max Color: 235; 100; 85
     Use rainbow: false
     Style: Flat Squares
-    Size (m): 0.14
+    Size (m): 0.095
     Size (Pixels): 3
     Decay Time: 0
     Topic:
@@ -215,8 +215,8 @@ Visualization Manager:
       History Policy: Keep Last
   - Class: rviz_default_plugins/Path
     Name: History - Cyan / Loop Corrected
-    Enabled: true
-    Value: true
+    Enabled: false
+    Value: false
     Color: 75; 175; 225
     Alpha: 0.7
     Line Style: Billboards

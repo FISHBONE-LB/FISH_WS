@@ -3,6 +3,33 @@
 #include "rclcpp/rclcpp.hpp"
 #include "tf2_ros/buffer.h"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "nav_msgs/msg/path.hpp"
+
+TEST(PathEndsAtGoal, WaitingPoseDoesNotCompleteTheOriginalAction)
+{
+  BT::BehaviorTreeFactory factory;
+  factory.registerFromPlugin(LATEST_GOAL_PLUGIN);
+  auto board = BT::Blackboard::create();
+  auto tree = factory.createTreeFromText(
+    "<root main_tree_to_execute='Main'><BehaviorTree ID='Main'>"
+    "<PathEndsAtGoal path='{path}' goal='{goal}'/>"
+    "</BehaviorTree></root>", board);
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = "odom_lio";
+  goal.pose.position.x = 1.;
+  board->set("goal", goal);
+  auto waiting = goal;
+  waiting.pose.position.y = .72;
+  nav_msgs::msg::Path path;
+  path.header = goal.header;
+  path.poses.push_back(waiting);
+  board->set("path", path);
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  tree.haltTree();
+  path.poses.back() = goal;
+  board->set("path", path);
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
+}
 
 TEST(LatestGoalPose, ClickTimeAnchorSurvivesMapCorrectionsAndNewGoalReanchors)
 {
@@ -54,7 +81,9 @@ namespace
 struct ObstacleWaitState
 {
   bool occupied{true}, finished{false}, new_goal{false};
-  int plans{0}, waits{0}, follows{0}, halted_waits{0};
+  bool path_available{false}, expired{false}, path_valid{true};
+  bool follow_blocked{false};
+  int plans{0}, waits{0}, follows{0}, halted_waits{0}, spins{0};
 };
 class SimulatedWait : public BT::StatefulActionNode
 {
@@ -84,7 +113,8 @@ public:
   }
   BT::NodeStatus onStart() override {++state_.follows; return onRunning();}
   BT::NodeStatus onRunning() override
-  {return state_.finished ? BT::NodeStatus::SUCCESS : BT::NodeStatus::RUNNING;}
+  {return state_.follow_blocked ? BT::NodeStatus::FAILURE :
+      state_.finished ? BT::NodeStatus::SUCCESS : BT::NodeStatus::RUNNING;}
   void onHalted() override {}
 private:
   ObstacleWaitState & state_;
@@ -100,6 +130,11 @@ void registerObstacleWaitNodes(BT::BehaviorTreeFactory & factory, ObstacleWaitSt
 {
   factory.registerFromPlugin("/opt/ros/humble/lib/libnav2_recovery_node_bt_node.so");
   factory.registerFromPlugin("/opt/ros/humble/lib/libnav2_pipeline_sequence_bt_node.so");
+  factory.registerFromPlugin("/opt/ros/humble/lib/libnav2_round_robin_node_bt_node.so");
+  factory.registerSimpleAction("Spin", [&state](BT::TreeNode &) {
+      ++state.spins; state.follow_blocked=false; return BT::NodeStatus::SUCCESS;
+    }, {BT::InputPort<double>("spin_dist"),BT::InputPort<double>("time_allowance"),
+      BT::InputPort<std::string>("server_timeout")});
   factory.registerNodeType<SimulatedRate>("RateController");
   factory.registerBuilder<SimulatedWait>("Wait", [&state](
       const std::string & name, const BT::NodeConfiguration & config) {
@@ -114,15 +149,68 @@ void registerObstacleWaitNodes(BT::BehaviorTreeFactory & factory, ObstacleWaitSt
     }, {BT::InputPort<std::string>("input"), BT::OutputPort<std::string>("output")});
   factory.registerSimpleAction("ComputePathToPose", [&state](BT::TreeNode &) {
       ++state.plans;
+      state.path_available = !state.occupied;
       return state.occupied ? BT::NodeStatus::FAILURE : BT::NodeStatus::SUCCESS;
     }, {BT::InputPort<std::string>("server_timeout"), BT::InputPort<std::string>("goal"),
       BT::OutputPort<std::string>("path"), BT::InputPort<std::string>("planner_id")});
+  factory.registerSimpleCondition("PathEndsAtGoal", [&state](BT::TreeNode &) {
+      return state.path_available ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+    }, {BT::InputPort<std::string>("path"),BT::InputPort<std::string>("goal")});
+  factory.registerSimpleCondition("PathExpiringTimer", [&state](BT::TreeNode &) {
+      return state.expired ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+    }, {BT::InputPort<std::string>("path"),BT::InputPort<double>("seconds")});
+  factory.registerSimpleAction("TruncatePathLocal", [](BT::TreeNode &) {
+      return BT::NodeStatus::SUCCESS;
+    }, {BT::InputPort<std::string>("input_path"),BT::OutputPort<std::string>("output_path"),
+      BT::InputPort<double>("distance_forward"),BT::InputPort<double>("distance_backward")});
+  factory.registerSimpleCondition("IsPathValid", [&state](BT::TreeNode &) {
+      return !state.occupied && state.path_valid ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
+    }, {BT::InputPort<std::string>("path"),BT::InputPort<int>("server_timeout")});
   factory.registerSimpleCondition("GoalUpdated", [&state](BT::TreeNode &) {
       const bool updated = state.new_goal; state.new_goal = false;
       return updated ? BT::NodeStatus::SUCCESS : BT::NodeStatus::FAILURE;
     });
 }
 }  // namespace
+
+TEST(ControllerRecovery, BlockedFollowTurnsButOccupiedGoalOnlyWaits)
+{
+  for (const auto & filename : {"navigate_w_replanning_and_recovery.xml",
+      "navigate_w_replanning_and_recovery_mppi.xml"})
+  {
+    ObstacleWaitState state; state.occupied=false; state.follow_blocked=true; state.finished=true;
+    BT::BehaviorTreeFactory factory; registerObstacleWaitNodes(factory,state);
+    auto tree=factory.createTreeFromFile(std::string(OBSTACLE_WAIT_BT_DIR)+"/"+filename);
+    auto status=BT::NodeStatus::RUNNING;
+    for (int i=0;i<30 && status==BT::NodeStatus::RUNNING;++i) {status=tree.tickRoot();}
+    EXPECT_EQ(status,BT::NodeStatus::SUCCESS);
+    EXPECT_EQ(state.spins,1); EXPECT_EQ(state.waits,1);
+    tree.haltTree();state=ObstacleWaitState{};
+    status=BT::NodeStatus::RUNNING;
+    for (int i=0;i<100 && status==BT::NodeStatus::RUNNING;++i) {status=tree.tickRoot();}
+    EXPECT_EQ(status,BT::NodeStatus::FAILURE);EXPECT_EQ(state.spins,0);
+  }
+}
+
+TEST(AdaptiveReplanning, ReusesHealthyRouteAndReplansOnExpiryOrBlockage)
+{
+  for (const auto & filename : {"navigate_w_replanning_and_recovery.xml",
+      "navigate_w_replanning_and_recovery_mppi.xml"})
+  {
+    ObstacleWaitState state; state.occupied=false;
+    BT::BehaviorTreeFactory factory; registerObstacleWaitNodes(factory,state);
+    auto tree=factory.createTreeFromFile(std::string(OBSTACLE_WAIT_BT_DIR)+"/"+filename);
+    for (int i=0;i<20;++i) {EXPECT_EQ(tree.tickRoot(),BT::NodeStatus::RUNNING);}
+    EXPECT_EQ(state.plans,1); EXPECT_EQ(state.follows,1);
+    state.expired=true;
+    EXPECT_EQ(tree.tickRoot(),BT::NodeStatus::RUNNING);
+    EXPECT_EQ(state.plans,2);
+    state.expired=false;state.path_valid=false;
+    EXPECT_EQ(tree.tickRoot(),BT::NodeStatus::RUNNING);
+    EXPECT_EQ(state.plans,3);
+    tree.haltTree();
+  }
+}
 
 TEST(ObstacleWaitRecovery, TemporaryObstacleResumesAndPersistentObstacleTerminates)
 {

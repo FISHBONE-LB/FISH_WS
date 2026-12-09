@@ -9,6 +9,20 @@ from dynamic_obstacles import DynamicObstacles
 
 
 class NearClearPriorityTests(unittest.TestCase):
+    def test_native_rays_clear_confirmed_moving_history_beyond_two_metres_only_with_proof(self):
+        cell=(2.3,0.,.4)
+        rays=[[4.,y,.4] for y in (-.016,0.,.016)]
+        for moving,raw,keep in ((True,rays,False),(False,rays,True),
+                                 (True,[rays[0]]*5,True),(True,rays+[cell],True),
+                                 (True,[],True)):
+            with self.subTest(moving=moving,raw=raw):
+                memory=ObstacleMemory(require_3d_clearing=True)
+                memory.mark_xyz([cell],(0.,0.,0.),10.)
+                for i in range(3):
+                    self.step(memory,11.+i*.125,[],dynamic=[moving],near_points=raw)
+                    if i<2:self.assertTrue(memory.cells)
+                self.assertEqual(bool(memory.cells),keep)
+
     def step(self,memory,stamp,points,ground=None,transient=None,dynamic=None,
              near_points=None,origin=(0.,0.,.4)):
         snapshot=memory.cells.copy();keys=list(snapshot)
@@ -50,6 +64,19 @@ class NearClearPriorityTests(unittest.TestCase):
         for i in range(10):
             self.step(memory,11.+i*.125,[],near_points=[[1.,0.,.4]])
         self.assertEqual(len(memory.cells),2)
+
+    def test_unclassified_unitree_scan_can_clear_multiple_distinct_raw_crossings(self):
+        cell = (1., 0., .4)
+        rays = [[1.5, y, .4] for y in (-.016, 0., .016)]
+        for raw, keep in ((rays, False), ([rays[0]] * 5, True), (rays + [cell], True)):
+            with self.subTest(raw=raw):
+                memory = ObstacleMemory(require_3d_clearing=True)
+                memory.mark_xyz([cell], (0., 0., 0.), 10.)
+                for index in range(3):
+                    self.step(memory, 11. + index * .125, [], near_points=raw)
+                    if index < 2:
+                        self.assertTrue(memory.cells)
+                self.assertEqual(bool(memory.cells), keep)
 
     def test_unitree_corridor_exit_accepts_short_floor_beam_with_occupied_veto(self):
         origin=(.28,0.,0.)

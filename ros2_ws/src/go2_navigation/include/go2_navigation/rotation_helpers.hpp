@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -166,6 +167,17 @@ private:
   bool alternative_{false}, escape_{false};
 };
 
+// Hand an ordinary path turn to checked walking arcs before its braking tail
+// settles below the quadruped's yaw gait threshold. Narrow passes retain their
+// exact geometric heading tolerance; this is never a collision exemption.
+inline double path_turn_handover_tolerance(
+  double tolerance, double minimum_yaw, double acceleration, double dt, bool narrow)
+{
+  if (narrow) {return tolerance;}
+  return tolerance + minimum_yaw * std::max(0.0, dt) +
+         minimum_yaw * minimum_yaw / (2.0 * acceleration);
+}
+
 inline double rotation_velocity(
   double error, double tolerance, double current,
   double maximum, double minimum, double gain, double acceleration, double dt)
@@ -233,6 +245,25 @@ inline double approach_arc_miss(double bearing, double distance, double speed, d
   if (std::abs(yaw_rate) < 1.e-6) {return std::abs(y);}
   const double radius = speed / yaw_rate;
   return std::abs(std::hypot(x, y-radius) - std::abs(radius));
+}
+
+inline double approach_entry_time(
+  double bearing, double distance, double speed, double yaw_rate, double tolerance)
+{
+  if (speed <= 0.0 || approach_arc_miss(bearing, distance, speed, yaw_rate) > 0.90 * tolerance) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const double target_x = distance * std::cos(bearing);
+  const double target_y = distance * std::sin(bearing);
+  const double horizon = std::min(2.5, (distance + tolerance) / speed);
+  for (double t = 0.025; t <= horizon; t += 0.025) {
+    const double x = std::abs(yaw_rate) < 1.e-6 ? speed * t :
+      speed * std::sin(yaw_rate * t) / yaw_rate;
+    const double y = std::abs(yaw_rate) < 1.e-6 ? 0.0 :
+      speed * (1.0 - std::cos(yaw_rate * t)) / yaw_rate;
+    if (std::hypot(x - target_x, y - target_y) <= 0.90 * tolerance) {return t;}
+  }
+  return std::numeric_limits<double>::infinity();
 }
 
 inline std::vector<double> rotation_sweep(double error, double velocity, double horizon)

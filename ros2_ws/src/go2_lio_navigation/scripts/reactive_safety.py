@@ -46,13 +46,34 @@ def motion_stop_reason(scan_valid, footprint_valid, memory_valid, command_fresh,
     for valid, reason in ((scan_valid, 'scan_unavailable'),
                           (footprint_valid, 'footprint_unavailable'),
                           (memory_valid, 'memory_unavailable'),
-                          (command_fresh, 'command_timeout'),
                           (finite_command, 'invalid_command'),
                           (hard_clear, 'occupied_footprint'),
-                          (turn_clear, 'braking_arc_blocked')):
+                          (turn_clear, 'braking_arc_blocked'),
+                          (command_fresh, 'command_timeout')):
         if not valid:
             return reason
     return 'none'
+
+
+class GaitStartupWindow:
+    """Bound a transient acceleration ramp; never authorize a steady crawl.
+
+    The caller must additionally verify the full fresh upstream command with
+    every live safety constraint. The actual emitted arc is still checked.
+    """
+    def __init__(self, minimum=.22, duration=.65):
+        self.minimum,self.duration=minimum,duration
+        self.since=None
+
+    def eligible(self, input_speed, intent_speed, intent_fresh, now):
+        if (not all(math.isfinite(v) for v in (input_speed,intent_speed,now)) or
+                not intent_fresh or intent_speed<self.minimum or
+                input_speed>=self.minimum):
+            self.since=None
+            return False
+        if input_speed<=1.e-6:return False
+        if self.since is None or now<self.since:self.since=now
+        return now-self.since<=self.duration
 
 
 def stop_zone_clear(points, front=.51, rear=.51, half_width=.33):
@@ -76,8 +97,10 @@ class ClosingApproach:
         self.points = []
         self.rates = []
         self.tracks = []
+        self.pose = None
+        self.track_heights = None
 
-    def observe(self, points, stamp, ego_velocity=(0., 0., 0.)):
+    def observe(self, points, stamp, ego_velocity=(0., 0., 0.), ego_pose=None, point_heights=None):
         self.points = list(points)
         distance = min((x for x, y in points if x > 0. and abs(y) <= self.half_width),
                        default=math.inf)
@@ -85,15 +108,31 @@ class ClosingApproach:
         rates, tracks = [], []
         previous = []
         if .02 <= dt <= .25 and all(math.isfinite(v) for v in ego_velocity):
-            vx, vy, wz = ego_velocity
-            c, s = math.cos(wz*dt), math.sin(wz*dt)
-            for px, py, old_rate in self.tracks:
-                px, py = px-vx*dt, py-vy*dt
-                previous.append((c*px+s*py, -s*px+c*py, old_rate))
+            if (ego_pose is not None and self.pose is not None and
+                    all(math.isfinite(v) for v in (*ego_pose,*self.pose))):
+                ox,oy,old_yaw=self.pose;nx,ny,new_yaw=ego_pose
+                co,so=math.cos(old_yaw),math.sin(old_yaw)
+                cn,sn=math.cos(new_yaw),math.sin(new_yaw)
+                for px,py,old_rate in self.tracks:
+                    dx,dy=co*px-so*py+ox-nx,so*px+co*py+oy-ny
+                    previous.append((cn*dx+sn*dy,-sn*dx+cn*dy,old_rate))
+            else:
+                vx, vy, wz = ego_velocity
+                c, s = math.cos(wz*dt), math.sin(wz*dt)
+                for px, py, old_rate in self.tracks:
+                    px, py = px-vx*dt, py-vy*dt
+                    previous.append((c*px+s*py, -s*px+c*py, old_rate))
+        self.pose=ego_pose
         # Batch correspondence in NumPy and fit each 5 cm surface neighborhood
         # once per frame. Re-fitting a dense patch for every individual return
         # in Python can block the scan callback far beyond its 15 Hz budget.
         previous = np.asarray(previous, dtype=float).reshape(-1, 3)
+        heights = (np.asarray(point_heights,dtype=float) if point_heights is not None else None)
+        if heights is not None and heights.shape!=(len(self.points),):
+            raise ValueError('Endpoint heights must match the observed points')
+        height_paired = (heights is not None and self.track_heights is not None and
+                         len(self.track_heights)==len(previous))
+        previous_heights = self.track_heights if height_paired else None
         nearest = {}
         models = {}
         eligible = [(i, x, y) for i, (x, y) in enumerate(self.points)
@@ -104,6 +143,13 @@ class ClosingApproach:
             dy = previous[None, :, 1]-current[:, None, 1]
             distances = dx*dx+dy*dy
             distances[(np.abs(dy) > .06) | (np.abs(dx) > 4.*dt+.03)] = np.inf
+            if heights is not None:
+                if height_paired:
+                    current_heights = heights[[i for i,_,_ in eligible]]
+                    dz = np.abs(current_heights[:,None]-previous_heights[None,:])
+                    distances[~np.isfinite(dz) | (dz>.06)] = np.inf
+                else:
+                    distances[:]=np.inf  # First height-tagged observation starts a new track.
             indices = np.argmin(distances, axis=1)
             nearest = {index:int(j) for row, ((index, _, _), j) in
                        enumerate(zip(eligible, indices)) if math.isfinite(distances[row, j])}
@@ -117,10 +163,14 @@ class ClosingApproach:
                 # a locally supported line instead; reject noisy corners
                 # and extrapolation beyond the observed surface.
                 key = (math.floor(px/.05), math.floor(py/.05))
+                if height_paired:key += (math.floor(heights[index]/.06),)
                 if key not in models:
                     cx, cy = (key[0]+.5)*.05, (key[1]+.5)*.05
                     nearby = previous[(previous[:, 0]-cx)**2+
                                       (previous[:, 1]-cy)**2 <= .25**2]
+                    if height_paired:
+                        spatial = (previous[:,0]-cx)**2+(previous[:,1]-cy)**2<=.25**2
+                        nearby = previous[spatial & (np.abs(previous_heights-heights[index])<=.06)]
                     models[key] = (len(nearby), self.surface_model(nearby))
                 count, model = models[key]
                 candidate = self.model_rate(model, x, y, dt)
@@ -148,6 +198,8 @@ class ClosingApproach:
             if x > 0. and abs(y) <= self.half_width:
                 tracks.append((x, y, candidate))
         self.rates, self.tracks = rates, tracks
+        self.track_heights = (np.asarray([heights[i] for i,(x,y) in enumerate(self.points)
+            if x>0. and abs(y)<=self.half_width]) if heights is not None else None)
         self.closing = max(rates, default=0.)
         self.distance, self.stamp = distance, stamp
 
@@ -241,45 +293,54 @@ def close_clearance_scale(points, vx, vy, wz, half_length=.51, half_width=.33):
         # an object is near the front rectangle but outside the whole sweep.
         radius=math.hypot(half_length,half_width)
         clearance=float(np.min(np.hypot(cloud[:, 0],cloud[:, 1])-radius,initial=np.inf))
-        blend=max(0.,min(1.,(clearance-.10)/.22))
+        blend=max(0.,min(1.,(clearance-.06)/.14))
         limit=.65+.75*blend
         return min(1.,limit/abs(wz))
-    cloud = cloud[(cloud[:, 0] >= -half_length) & (cloud[:, 0] <= 1.0)]
+    # Forward passing caution concerns the approaching half of the body.
+    # Returns already behind the centre must not hold an otherwise clear
+    # departure at minimum gait. Full-body braking still checks rear corners.
+    cloud = cloud[(cloud[:, 0] >= 0.) & (cloud[:, 0] <= 1.0)]
     clearance = float(np.min(np.hypot(np.maximum(np.abs(cloud[:, 0])-half_length, 0.),
                                     np.maximum(np.abs(cloud[:, 1])-half_width, 0.)),
                              initial=np.inf))
     if clearance >= .35:
         return 1.
-    # Retain full caution within 20 cm of the protected footprint; continuously
-    # join normal speed across the next 15 cm instead of a binary limit jump.
-    blend = max(0., min(1., (clearance-.20)/.15))
+    # Keep the narrowest passes slow and release speed continuously as the
+    # measured gap grows. The independent braking arc still checks each command.
+    blend = max(0., min(1., (clearance-.10)/.25))
     # Soft passing caution must stay above the Go2's stable 0.22 m/s gait
     # threshold. The subsequent full-footprint braking check can still stop.
-    linear_limit, angular_limit = .26+.39*blend, .65+.75*blend
+    linear_limit, angular_limit = .26+.54*blend, .65+.75*blend
     speed = math.hypot(vx, vy)
     return min(1., linear_limit/speed if speed > linear_limit else 1.,
                angular_limit/abs(wz) if abs(wz) > angular_limit else 1.)
 
 
-class TurnRecoveryHold:
-    """Stop immediately, then wait briefly for a stable clear turn."""
+class ClearanceRecoveryHold:
+    """Require sustained clearance after a blocked motion."""
 
     def __init__(self, clear_seconds=.10):
         self.clear_seconds = clear_seconds
         self.blocked = False
         self.clear_since = None
 
-    def allows(self, turning, permitted, now):
-        if not turning:
+    def block(self):
+        self.blocked = True
+        self.clear_since = None
+
+    def allows(self, moving, permitted, now, observed=True):
+        if not moving:
             self.clear_since = None
             return True
         if not permitted:
-            self.blocked = True
-            self.clear_since = None
+            self.block()
             return False
         if not self.blocked:
             return True
-        if self.clear_since is None:
+        if not observed:
+            self.clear_since = None
+            return False
+        if self.clear_since is None or now < self.clear_since:
             self.clear_since = now
         if now - self.clear_since < self.clear_seconds:
             return False

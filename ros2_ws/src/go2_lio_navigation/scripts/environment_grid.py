@@ -49,11 +49,16 @@ def cleared_point_mask(points, volumes, tree=None):
     return remove
 
 
-def voxel_filter(points, leaf):
+def voxel_filter(points, leaf, return_indices=False, prefer=None):
     points = np.asarray(points, dtype=np.float32).reshape(-1, 3)
-    points = points[np.isfinite(points).all(axis=1)]
+    valid = np.flatnonzero(np.isfinite(points).all(axis=1))
+    points = points[valid]
     if len(points) == 0:
-        return points
+        return (points,valid) if return_indices else points
+    priority=np.arange(len(points))
+    if prefer is not None:
+        flags=np.asarray(prefer,dtype=bool)[valid]
+        priority=np.r_[np.flatnonzero(flags),np.flatnonzero(~flags)]
     keys = np.floor(points / leaf).astype(np.int64)
     lower, upper = keys.min(axis=0), keys.max(axis=0)
     extent = [int(hi) - int(lo) + 1 for lo, hi in zip(lower, upper)]
@@ -62,11 +67,351 @@ def voxel_filter(points, leaf):
         # structured sort. Preserve the original first point and output order.
         shifted = keys - lower
         packed = (shifted[:, 0] * extent[1] + shifted[:, 1]) * extent[2] + shifted[:, 2]
-        _, indices = np.unique(packed, return_index=True)
+        _, indices = np.unique(packed[priority], return_index=True)
     else:
         # Keep equality exact even for an unusually large sparse extent.
-        _, indices = np.unique(keys, axis=0, return_index=True)
-    return points[np.sort(indices)]
+        _, indices = np.unique(keys[priority], axis=0, return_index=True)
+    indices = np.sort(priority[indices])
+    return (points[indices],valid[indices]) if return_indices else points[indices]
+
+
+def reference_self_keep(body_points, heights, front_boundary=.19, ground_tolerance=.05):
+    """Match the projector's acquisition-body mask, retaining measured ground.
+
+    This selects new reference inputs only; it never clears a world-map region
+    or supplies free-space evidence to navigation memory.
+    """
+    x,y=body_points[:,:2].T
+    own=((x>-.40)&(x<min(.19,front_boundary))&(np.abs(y)<.24)) | (
+         (x>=.19)&(x<front_boundary)&(np.abs(y)<.15))
+    ground=np.zeros(len(body_points),dtype=bool) if heights is None else (
+        np.isfinite(heights)&(heights<=ground_tolerance))
+    return ~own | ground
+
+
+def confirmed_reference_selection(points, ground, origins, selected, near_radius=1., baseline=.20):
+    """Confirm near-body structure in world voxels using actual viewing origins.
+
+    Far observations, measured ground and translated corroborating views are
+    retained. Missing provenance retains geometry. This is static-reference
+    admission, never a free-space test or a change to live obstacle sensing.
+    """
+    if not len(points):return selected
+    keys=np.floor(points/.08).astype(np.int64)
+    low=keys.min(axis=0);extent=keys.max(axis=0)-low+1
+    if int(extent[0])*int(extent[1])*int(extent[2])<=np.iinfo(np.int64).max:
+        k=keys-low;packed=(k[:,0]*extent[1]+k[:,1])*extent[2]+k[:,2]
+        order=np.argsort(packed,kind='stable');starts=np.r_[0,np.flatnonzero(np.diff(packed[order]))+1]
+    else:
+        order=np.lexsort((keys[:,2],keys[:,1],keys[:,0]))
+        starts=np.r_[0,np.flatnonzero(np.any(np.diff(keys[order],axis=0),axis=1))+1]
+    inverse=np.empty(len(points),dtype=np.int64)
+    inverse[order]=np.repeat(np.arange(len(starts)),np.diff(np.r_[starts,len(points)]))
+    unknown=~np.isfinite(origins).all(axis=1)
+    far=np.linalg.norm(points[:,:2]-np.nan_to_num(origins),axis=1)>=near_radius
+    trusted=np.logical_or.reduceat((ground|unknown|far)[order],starts)
+    minimum=np.minimum.reduceat(np.where(unknown[:,None],np.inf,origins)[order],starts,axis=0)
+    maximum=np.maximum.reduceat(np.where(unknown[:,None],-np.inf,origins)[order],starts,axis=0)
+    translated=np.max(maximum-minimum,axis=1)>=baseline
+    return selected[(trusted|translated)[inverse[selected]]]
+
+
+class ReferenceTileCache:
+    """Rebuild only changed world tiles, including neighbouring floor support.
+
+    Inputs are immutable world-cloud arrays indexed by observation identity.
+    Replacing/removing one observation invalidates both its old and new tiles;
+    loop correction and evidence-based clearing therefore cannot leave ghosts.
+    """
+
+    def __init__(self, leaf, tolerance, overlap, tile_size=2.0, near_radius=1., view_baseline=.20):
+        self.leaf, self.tolerance, self.overlap = leaf, tolerance, overlap
+        self.tile_size = tile_size
+        # The anchored fit uses 20 cm seeds out to 65 cm; the legacy fit uses
+        # 46 cm neighbourhoods. An 80 cm halo includes complete seed cells.
+        self.halo = .80
+        self.observations = {}
+        self.raw_tiles = {}
+        self.raw_mask_tiles = {}
+        self.ground_masks = {}
+        self.voxel_tiles = {}
+        self.voxel_masks = {}
+        self.tiles = {}
+        self.last_rebuilt_tiles = 0
+        self.anchored = None
+        self.confirmation = None
+        self.near_radius,self.view_baseline=near_radius,view_baseline
+        self.observers={}
+        self.raw_origin_tiles={}
+
+    def update(self, observations, ground_masks=None, observers=None):
+        anchored=ground_masks is not None
+        confirmation=observers is not None
+        mode_changed=(self.anchored is not None and self.anchored!=anchored) or (
+            self.confirmation is not None and self.confirmation!=confirmation)
+        self.anchored=anchored
+        self.confirmation=confirmation
+        observers={} if observers is None else observers
+        ground_masks = {} if ground_masks is None else ground_masks
+        dirty = set()
+        for key in self.observations.keys() - observations.keys():
+            _, old_tiles = self.observations.pop(key)
+            self.ground_masks.pop(key,None)
+            self.observers.pop(key,None)
+            for tile in old_tiles:
+                del self.raw_tiles[tile][key]
+                del self.raw_mask_tiles[tile][key]
+                del self.raw_origin_tiles[tile][key]
+                dirty.add(tile)
+                if not self.raw_tiles[tile]:
+                    del self.raw_tiles[tile]
+                    del self.raw_mask_tiles[tile]
+                    del self.raw_origin_tiles[tile]
+        for key, points in observations.items():
+            old = self.observations.get(key)
+            mask = ground_masks.get(key)
+            origins=observers.get(key)
+            if not mode_changed and old is not None and old[0] is points and self.ground_masks.get(key) is mask and self.observers.get(key) is origins:
+                continue
+            flags = np.zeros(len(points),dtype=bool) if mask is None else np.asarray(mask,dtype=bool)
+            if flags.shape!=(len(points),):raise ValueError('Ground observations must match keyframe points')
+            self.ground_masks[key] = mask
+            self.observers[key]=origins
+            origin_values=np.full((len(points),2),np.nan) if origins is None else np.asarray(origins)
+            if origin_values.shape!=(len(points),2):raise ValueError('Viewing origins must match reference endpoints')
+            if old is not None:
+                for tile in old[1]:
+                    del self.raw_tiles[tile][key]
+                    del self.raw_mask_tiles[tile][key]
+                    del self.raw_origin_tiles[tile][key]
+                    dirty.add(tile)
+                    if not self.raw_tiles[tile]:
+                        del self.raw_tiles[tile]
+                        del self.raw_mask_tiles[tile]
+                        del self.raw_origin_tiles[tile]
+            keys = np.floor(points[:, :2] / self.tile_size).astype(np.int64)
+            order = np.lexsort((keys[:, 1], keys[:, 0]))
+            groups = keys[order]
+            starts = np.r_[0, np.flatnonzero(np.any(np.diff(groups, axis=0), axis=1)) + 1,
+                           len(order)] if len(order) else np.array([0])
+            new_tiles = set()
+            for start, end in zip(starts[:-1], starts[1:]):
+                tile = tuple(groups[start])
+                self.raw_tiles.setdefault(tile, {})[key] = points[order[start:end]]
+                self.raw_mask_tiles.setdefault(tile,{})[key] = flags[order[start:end]]
+                self.raw_origin_tiles.setdefault(tile,{})[key] = origin_values[order[start:end]]
+                new_tiles.add(tile)
+            dirty.update(new_tiles)
+            self.observations[key] = (points, new_tiles)
+
+        # Collapse repeated observations once per raw tile, then share these
+        # voxels between all neighbouring floor fits. Dense overlapping scans
+        # otherwise get filtered repeatedly for each tile's support halo.
+        for tile in dirty:
+            if tile in self.raw_tiles:
+                entries = list(self.raw_tiles[tile])
+                flags = np.concatenate([self.raw_mask_tiles[tile][key] for key in entries])
+                raw=np.concatenate([self.raw_tiles[tile][key] for key in entries])
+                _,selected=voxel_filter(raw,self.leaf,True,flags)
+                if confirmation:
+                    origins=np.concatenate([self.raw_origin_tiles[tile][key] for key in entries])
+                    selected=confirmed_reference_selection(raw,flags,origins,selected,self.near_radius,self.view_baseline)
+                self.voxel_tiles[tile]=raw[selected]
+                self.voxel_masks[tile] = flags[selected]
+            else:
+                self.voxel_tiles.pop(tile, None)
+                self.voxel_masks.pop(tile,None)
+
+        # A changed seed can affect the fitted plane in a neighbouring tile.
+        affected = {(x + dx, y + dy) for x, y in dirty
+                    for dx in (-1, 0, 1) for dy in (-1, 0, 1)}
+        self.last_rebuilt_tiles = 0
+        active = affected & self.raw_tiles.keys()
+        for tile in affected-active:self.tiles.pop(tile,None)
+        if active:
+            # Fit each supported ground neighbourhood once for the union of
+            # changed tiles. Re-fitting overlapping halos separately made a
+            # stationary refresh rebuild the same floor dozens of times.
+            context = {(x+dx,y+dy) for x,y in active
+                       for dx in (-1,0,1) for dy in (-1,0,1)} & self.voxel_tiles.keys()
+            ordered = sorted(context)
+            flags=np.concatenate([self.voxel_masks[t] for t in ordered])
+            points,selected = voxel_filter(np.concatenate([self.voxel_tiles[t] for t in ordered]),self.leaf,True,flags)
+            measured_floor = flags[selected]
+            owned = np.floor(points[:,:2]/self.tile_size).astype(np.int64)
+            points = fuse_observed_floor(points, measured_floor)
+            if anchored:
+                points,heights = anchored_reference_ground(points,measured_floor,self.tolerance)
+            else:
+                points,heights = flatten_reference_ground(points,self.tolerance,self.overlap)
+            # Preserve classification made in the original scan, before
+            # historic vertical drift superimposes several floor bands.
+            # The flag belongs to the selected endpoint, not a nearby object.
+            heights[measured_floor] = 0.
+            for tile in sorted(active):
+                selected = (owned[:,0]==tile[0]) & (owned[:,1]==tile[1])
+                self.tiles[tile] = (points[selected],heights[selected])
+                self.last_rebuilt_tiles += 1
+
+        if not self.tiles:
+            return np.empty((0, 3), dtype=np.float32), np.empty(0, dtype=np.float32)
+        return (np.concatenate([self.tiles[t][0] for t in sorted(self.tiles)]),
+                np.concatenate([self.tiles[t][1] for t in sorted(self.tiles)]))
+
+
+def xy_cell_groups(points, spacing):
+    """Exact lexicographic XY groups using a one-dimensional integer sort."""
+    keys = np.floor(points[:, :2] / spacing).astype(np.int64)
+    lower = keys.min(axis=0)
+    extent = keys.max(axis=0)-lower+1
+    if int(extent[0])*int(extent[1]) > np.iinfo(np.int64).max:
+        return np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+    shifted = keys-lower
+    packed = shifted[:, 0]*extent[1]+shifted[:, 1]
+    codes, inverse, count = np.unique(packed, return_inverse=True, return_counts=True)
+    cells = np.column_stack((codes//extent[1], codes%extent[1]))+lower
+    return cells, inverse, count
+
+
+def fuse_observed_floor(points, measured_floor, max_offset=.16):
+    """Align conflicting measured floor bands only with broad overlap evidence.
+
+    This changes reference geometry, never native scans, pose graph or safety
+    observations. A single raised surface or step edge has no 2-D overlapping
+    floor support and cannot activate the correction. Unknown/non-floor points
+    retain their exact XYZ, including real low obstacles.
+    """
+    selected = np.flatnonzero(measured_floor)
+    if len(selected) < 24:return points
+    floor = points[selected]
+    cells, index, _ = xy_cell_groups(floor, .08)
+    low = np.full(len(cells), np.inf);high = np.full(len(cells), -np.inf)
+    np.minimum.at(low,index,floor[:,2]);np.maximum.at(high,index,floor[:,2])
+    overlap = np.flatnonzero((high-low>.06)&(high-low<=max_offset))
+    if len(overlap)<6:return points
+    centers = (cells[overlap]+.5)*.08
+    distance, neighbours = cKDTree(centers).query(centers,k=12,distance_upper_bound=.30)
+    valid = np.isfinite(distance)
+    xy = centers[np.minimum(neighbours,len(centers)-1)]-centers[:,None,:]
+    n = valid.sum(axis=1)
+    mean = np.where(valid[:,:,None],xy,0.).sum(axis=1)/np.maximum(n,1)[:,None]
+    xy = np.where(valid[:,:,None],xy-mean[:,None,:],0.)
+    covariance = np.einsum('nki,nkj->nij',xy,xy)/np.maximum(n,1)[:,None,None]
+    broad = (n>=6)&(np.linalg.eigvalsh(covariance)[:,0]>=.002)
+    if not broad.any():return points
+    supported = np.zeros(len(cells),dtype=bool);supported[overlap[broad]]=True
+    fitted,height = flatten_reference_ground(floor,max_offset)
+    # The accepted lower plane must itself agree with an actual low return in
+    # this same column. Never extrapolate a neighbour over an unobserved hole.
+    accept = supported[index] & (height==0.) & (np.abs(fitted[:,2]-low[index])<=.04)
+    if not accept.any():return points
+    result = points.copy();result[selected[accept],2] = fitted[accept,2]
+    return result
+
+
+def anchored_reference_ground(points, measured_floor, tolerance=.05):
+    """Measure reference heights against acquisition-confirmed ground only.
+
+    An occluded floor must not make a tabletop or the lowest visible box into
+    a new green floor. Unsupported/negative geometry remains unknown at its
+    original XYZ; no clear rays or navigation occupancy are generated here.
+    """
+    heights=np.full(len(points),np.nan,dtype=np.float32)
+    heights[measured_floor]=0.
+    ground=points[measured_floor]
+    if len(ground)<4:return points,heights
+    spacing=.20
+    cells,index,count=xy_cell_groups(ground,spacing)
+    order=np.lexsort((ground[:,2],index));starts=np.cumsum(count)-count
+    seeds=ground[order[starts+(count-1)//4]]
+    if len(seeds)<4:return points,heights
+    query,groups,_=xy_cell_groups(points,spacing)
+    centers=(query+.5)*spacing
+    distance,neighbours=cKDTree(seeds[:,:2]).query(centers,k=16,distance_upper_bound=.65)
+    nearby=np.isfinite(distance)
+    samples=seeds[np.minimum(neighbours,len(seeds)-1)]
+    low=np.sort(np.where(nearby,samples[:,:,2],np.inf),axis=1)[
+        np.arange(len(query)),nearby.sum(axis=1)//4]
+    # Only use local confirmed-floor surfaces near the same low band. A step
+    # or drop need not be interpolated into a ramp to colour an unknown point.
+    inlier=nearby&(np.abs(samples[:,:,2]-low[:,None])<=.05)
+    n=inlier.sum(axis=1);safe=np.maximum(n,1)
+    reference=np.column_stack((centers,np.where(np.isfinite(low),low,0.)))
+    local=samples-reference[:,None,:]
+    mean=np.where(inlier[:,:,None],local,0.).sum(axis=1)/safe[:,None]
+    x,y,z=np.where(inlier[:,:,None],local-mean[:,None,:],0.).transpose(2,0,1)
+    xx,yy,xy=(x*x).sum(axis=1),(y*y).sum(axis=1),(x*y).sum(axis=1)
+    xz,yz=(x*z).sum(axis=1),(y*z).sum(axis=1)
+    determinant=xx*yy-xy*xy
+    supported=(n>=4)&(determinant>=.001)&(distance[:,0]<=.30)
+    denominator=np.where(supported,determinant,1.)
+    sx=(xz*yy-yz*xy)/denominator;sy=(yz*xx-xz*xy)/denominator
+    supported&=np.hypot(sx,sy)<=np.tan(np.radians(30.))
+    dx,dy=(points[:,:2]-(centers+mean[:,:2])[groups]).T
+    floor=(reference[:,2]+mean[:,2])[groups]+sx[groups]*dx+sy[groups]*dy
+    residual=points[:,2]-floor
+    known=supported[groups]&np.isfinite(residual)&(residual>=-tolerance)
+    heights[known]=residual[known]
+    flat=known&(np.abs(residual)<tolerance-1.e-6)
+    result=points.copy();result[flat,2]=floor[flat];heights[flat]=0.
+    heights[measured_floor]=0.
+    return result,heights
+
+
+def flatten_reference_ground(points, tolerance, overlapping_floor_tolerance=0.):
+    """Snap small offsets to a supported local ground plane, in map coordinates."""
+    if not len(points):
+        return points, np.empty(0, dtype=np.float32)
+
+    # One lower surface sample per 20 cm cell keeps walls and repeated scans
+    # from dominating nearby floor returns. Use measured XY for the plane fit.
+    spacing = .20
+    cells, index, count = xy_cell_groups(points, spacing)
+    order = np.lexsort((points[:, 2], index))
+    starts = np.cumsum(count) - count
+    low = points[order[starts + (count - 1) // 5], 2]
+    floor_returns = points[:, 2] <= low[index] + .025
+    floor_count = np.bincount(index[floor_returns], minlength=len(cells))
+    seeds = points[order[starts + (floor_count - 1) // 2]]
+    centers = (cells + .5) * spacing
+    distance, neighbors = cKDTree(centers).query(centers, k=16, distance_upper_bound=.46)
+    nearby = np.isfinite(distance)
+    samples = seeds[np.minimum(neighbors, len(seeds) - 1)]
+    local_low = np.sort(np.where(nearby, samples[:, :, 2], np.inf), axis=1)[
+        np.arange(len(cells)), nearby.sum(axis=1) // 4]
+    inlier = nearby & (np.abs(samples[:, :, 2] - local_low[:, None]) <= .035)
+    support = inlier.sum(axis=1)
+    local = samples - np.column_stack((centers, local_low))[:, None, :]
+    total = np.where(inlier[:, :, None], local, 0.).sum(axis=1)
+    mean = total / np.maximum(support, 1)[:, None]
+    x, y, z = np.where(inlier[:, :, None], local - mean[:, None, :], 0.).transpose(2, 0, 1)
+    xx, yy, xy = (x*x).sum(axis=1), (y*y).sum(axis=1), (x*y).sum(axis=1)
+    xz, yz = (x*z).sum(axis=1), (y*z).sum(axis=1)
+    determinant = xx*yy - xy*xy
+    supported = (support >= 4) & (determinant >= .001)
+    denominator = np.where(supported, determinant, 1.)
+    slope_x = (xz*yy - yz*xy) / denominator
+    slope_y = (yz*xx - xz*xy) / denominator
+    supported &= np.hypot(slope_x, slope_y) <= np.tan(np.radians(30.))
+    dx, dy = (points[:, :2] - (centers + mean[:, :2])[index]).T
+    floor = (local_low + mean[:, 2])[index] + slope_x[index]*dx + slope_y[index]*dy
+    height = points[:, 2] - floor
+
+    # Leave unobserved ground and actual steps at their measured heights.
+    supported = supported[index]
+    flat = supported & (np.abs(height) < tolerance - 1.e-6)
+    if overlapping_floor_tolerance > tolerance:
+        # A second floor band can accumulate as the robot walks. Snap it
+        # only where this same small XY patch also has a measured lower floor.
+        # An isolated raised surface retains its measured height.
+        _, patch, _ = xy_cell_groups(points, .075)
+        floor_seen = np.bincount(patch[supported & (np.abs(height) <= .01)],
+                                 minlength=patch.max() + 1) > 0
+        flat |= supported & floor_seen[patch] & (height > 0.) & (
+            height <= overlapping_floor_tolerance + 1.e-6)
+    result = points.copy()
+    result[flat, 2] = floor[flat]
+    return result, np.where(flat, 0., np.where(supported, height, np.nan)).astype(np.float32)
 
 
 def pose_matrix(pose):
@@ -99,7 +444,7 @@ def transform_points(points, matrix):
 
 def build_layers(points, resolution=0.15, min_points=2, max_extent=60.0,
                  max_slope=30.0, max_step=0.15, max_roughness=0.10,
-                 obstacle_height=0.22, previous_bounds=None):
+                 obstacle_height=0.22, previous_bounds=None, floor_noise_tolerance=.01):
     """Return observed heights in metres and terrain costs; unknown stays NaN/-1.
 
     These persistent layers are reference maps. Unobserved rays are never
@@ -160,6 +505,12 @@ def build_layers(points, resolution=0.15, min_points=2, max_extent=60.0,
     normalized = np.maximum.reduce([
         slope / max_slope, step.ravel() / max_step, roughness / max_roughness,
     ])
+    # Measured differences of a few millimetres should have the same display
+    # cost as a perfectly flat cell. Keep genuine steps, slopes and unknowns.
+    flat = ((step.ravel() <= floor_noise_tolerance) &
+            ((maximum - minimum) <= floor_noise_tolerance) &
+            (np.tan(np.radians(slope)) * resolution <= floor_noise_tolerance))
+    normalized[flat] = 0.
     normalized[(maximum - minimum) >= obstacle_height] = 1.0
     costs = np.full(size, -1, dtype=np.int8)
     costs[known] = np.where(normalized[known] >= 1.0, 100,

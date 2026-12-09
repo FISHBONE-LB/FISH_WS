@@ -31,7 +31,7 @@ fi
 
 sudo apt install -y \
   build-essential cmake git python3-colcon-common-extensions python3-rosdep \
-  python3-pip python3-venv python3-pyqt5 python3-pyqt5.qtsvg \
+  python3-pip python3-venv python3-pyqt5 python3-pyqt5.qtsvg python3-pyqt5.qtwebengine \
   python3-opencv python3-numpy python3-pyaudio portaudio19-dev \
   fonts-noto-cjk espeak-ng libopencv-dev libyaml-cpp-dev libgl1 \
   gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good \

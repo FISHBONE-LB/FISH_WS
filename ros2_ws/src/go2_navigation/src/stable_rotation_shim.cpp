@@ -51,9 +51,11 @@ public:
     goal_identity_ = parameter("goal_identity_distance", 0.15);
     approach_distance_ = parameter("goal_approach_distance", 0.90);
     approach_speed_ = parameter("goal_approach_speed", 0.24);
+    passing_speed_ = parameter("passing_speed", 0.55);
     position_approach_distance_ = parameter("position_approach_distance", 0.30);
     corridor_max_width_ = parameter("corridor_max_width", 1.20);
     corridor_margin_ = parameter("corridor_margin", 0.02);
+    walking_heading_limit_ = parameter("walking_heading_limit", 0.95);
     nav2_util::declare_parameter_if_not_declared(
       node, name + ".corridor_alignment", rclcpp::ParameterValue(true));
     corridor_enabled_ = node->get_parameter(name + ".corridor_alignment").as_bool();
@@ -64,8 +66,11 @@ public:
       rotate_to_heading_angular_vel_ <= 0.0 || max_angular_accel_ <= 0.0 ||
       min_final_rotation_speed_ <= 0.0 || goal_hysteresis_ < 0.0 || goal_identity_ <= 0.0 ||
       approach_distance_ <= 0.0 || approach_speed_ <= 0.0 || position_approach_distance_ <= 0.0 ||
+      !std::isfinite(passing_speed_) || passing_speed_ < .22 || passing_speed_ > .80 ||
       !std::isfinite(corridor_max_width_) || corridor_max_width_ <= 0.0 ||
-      !std::isfinite(corridor_margin_) || corridor_margin_ < 0.0)
+      !std::isfinite(corridor_margin_) || corridor_margin_ < 0.0 ||
+      !std::isfinite(walking_heading_limit_) || walking_heading_limit_ <= 0. ||
+      walking_heading_limit_ > 1.4)
     {
       throw std::runtime_error("Invalid stable rotation controller limits");
     }
@@ -87,9 +92,12 @@ public:
       in_rotation_ = false;
       last_angular_vel_ = 0.0;
       goal_capture_.reset();
+      terminal_turn_ = false;
       handoff_.reset();
+      turn_reposition_.reset();
       corridor_misses_ = 0;
       corridor_ = {};
+      last_walking_speed_ = 0.;
     }
     have_goal_ = !path.poses.empty();
     if (have_goal_) {last_goal_ = path.poses.back();}
@@ -123,6 +131,13 @@ public:
     }
     const double goal_distance = std::hypot(
       pose.pose.position.x - goal.pose.position.x, pose.pose.position.y - goal.pose.position.y);
+    if (!rotate_to_goal_heading_ && goal_distance <= pose_tolerance.position.x) {
+      geometry_msgs::msg::TwistStamped stopped;
+      stopped.header = pose.header;
+      last_angular_vel_ = 0.0;
+      publish_diagnostic("goal_stop", stopped, 0.0);
+      return stopped;
+    }
     const double yaw = tf2::getYaw(pose.pose.orientation);
     execution_ = execution_safety_->snapshot(costmap_ros_->getGlobalFrameID(),
       pose.pose.position.x, pose.pose.position.y, yaw);
@@ -135,8 +150,40 @@ public:
     obstacles_ = execution_.enabled ? execution_.points :
       local_obstacles(*costmap_ros_->getCostmap(), pose.pose.position.x,
       pose.pose.position.y, yaw, costmap_ros_->getLayeredCostmap()->isTrackingUnknown());
+    if (execution_.enabled && !execution_arc_clear(
+        obstacles_, 0., 0., 0., footprint.first, footprint.second, 0.))
+    {
+      geometry_msgs::msg::TwistStamped stopped;
+      stopped.header = pose.header;
+      last_angular_vel_ = 0.;
+      publish_diagnostic("body_obstructed", stopped, 0.);
+      const auto inside=[&](const ObstaclePoint & p) {
+          return std::abs(p.x)<=footprint.first && std::abs(p.y)<=footprint.second;
+        };
+      RCLCPP_WARN_THROTTLE(logger_,*clock_,2000,
+        "Holding for protected-body overlap: scan=%zu memory=%zu native=%zu; scan age %.3f s",
+        static_cast<std::size_t>(std::count_if(execution_.raw.begin(),execution_.raw.end(),inside)),
+        static_cast<std::size_t>(std::count_if(execution_.memory.begin(),execution_.memory.end(),inside)),
+        static_cast<std::size_t>(std::count_if(execution_.native.begin(),execution_.native.end(),inside)),
+        execution_.scan_age);
+      // An expected obstacle hold is a valid zero command. Throwing at 20 Hz
+      // exhausted controller patience, canceled the path and restarted the BT
+      // every 1.2 s. The normal measured-progress deadline still bounds waits.
+      return stopped;
+    }
+    if (turn_reposition_ && std::hypot(
+        pose.pose.position.x - turn_reposition_->x, pose.pose.position.y - turn_reposition_->y) > .50)
+    {
+      turn_reposition_.reset();
+    }
     turn_speed_limit_ = clearance_limits(obstacles_, footprint.first, footprint.second, true).angular;
-    auto sampled = sampled_path(pose, current_time);
+    const auto limits = clearance_limits(obstacles_, footprint.first, footprint.second);
+    const double near_lookahead = std::min(forward_sampling_distance_, 0.45);
+    const double open_fraction = execution_.enabled ?
+      std::clamp((limits.linear - 0.50) / 0.15, 0.0, 1.0) : 1.0;
+    const double lookahead = near_lookahead + open_fraction *
+      (forward_sampling_distance_ - near_lookahead);
+    auto sampled = sampled_path(pose, current_time, lookahead);
     const auto & sample = sampled.second;
     const double bearing = std::atan2(sample.pose.position.y - pose.pose.position.y,
       sample.pose.position.x - pose.pose.position.x);
@@ -184,13 +231,19 @@ public:
       std::abs(detected.heading) <= .25 && goal_distance > position_approach_distance_ &&
       path_enters_corridor(detected, {{c * sample_x + s * sample_y, -s * sample_x + c * sample_y}}))
     {
-      // Centre between the measured walls with a slow arc. The grid path can
-      // be several centimetres off-centre even in a straight passage.
-      const double vx = std::min(.24, approach_speed_);
-      const double wz = corridor_center_yaw(detected, vx, forward_sampling_distance_);
-      if (vx >= execution_.minimum_translation && execution_.allows(vx, 0., wz) &&
-        walking_arc_clear(pose, vx, wz, std::min(simulate_ahead_time_, goal_distance / vx)))
-      {
+      // Centre between the measured walls. Choose the fastest checked gait
+      // allowed by this clearance instead of fixing every passage at .24 m/s.
+      double previous_speed = -1.;
+      for (const double speed : {passing_speed_, .40, .32, .26, .24}) {
+        const double vx = std::min({speed, limits.linear, passing_speed_});
+        if (vx == previous_speed) {continue;}
+        previous_speed = vx;
+        const double wz = corridor_center_yaw(detected, vx, forward_sampling_distance_);
+        if (vx < execution_.minimum_translation || !execution_.allows(vx, 0., wz) ||
+          !walking_arc_clear(pose, vx, wz, std::min(simulate_ahead_time_, goal_distance / vx)))
+        {
+          continue;
+        }
         geometry_msgs::msg::TwistStamped command;
         command.header = pose.header;
         command.twist.linear.x = vx;
@@ -203,10 +256,10 @@ public:
         return command;
       }
     }
-    if (!rotate_to_goal_heading_ && goal_distance < position_approach_distance_) {
-      // ControllerServer checks the strict goal radius after this command,
-      // using a fresh pose. An independent stop here can make a single noisy
-      // boundary sample stop the gait while the action remains active.
+    if (!rotate_to_goal_heading_ && goal_distance < position_approach_distance_ &&
+      std::hypot(sample.pose.position.x - goal.pose.position.x,
+      sample.pose.position.y - goal.pose.position.y) <= pose_tolerance.position.x)
+    {
       if (auto command = approach_position(
           pose, goal, goal_distance, pose_tolerance.position.x))
       {
@@ -215,6 +268,8 @@ public:
         return *command;
       }
       // If the direct final arc is obstructed, retain full DWB obstacle detours.
+    } else {
+      terminal_turn_ = false;
     }
     if (rotate_to_goal_heading_ && goal_capture_.update(
         goal_distance, pose_tolerance.position.x, goal_hysteresis_))
@@ -228,8 +283,45 @@ public:
     const double shortest_error = angles::shortest_angular_distance(yaw, heading);
     const double now = current_time.seconds();
     path_turn_.update(heading, yaw, now);
+    if (execution_.enabled && !narrow && !path_turn_.escape() &&
+      std::abs(shortest_error) <= std::max(disengage, std::min(.55, walking_heading_limit_)) &&
+      goal_distance > approach_distance_)
+    {
+      const double sample_distance = std::hypot(sample_x, sample_y);
+      if (limits.linear <= 0.50 && sample_distance >= 0.15) {
+        // A stopped robot beside an obstacle can keep scoring in-place turns
+        // even with an ordinary detour heading. Try a checked walking arc
+        // before demanding near-perfect alignment and a stationary pivot.
+        double previous_speed = -1.;
+        for (const double speed : {passing_speed_, .40, .32, .26, .24}) {
+          const double vx = std::min({speed, limits.linear, passing_speed_});
+          if (vx == previous_speed) {continue;}
+          previous_speed = vx;
+          const double wz = std::clamp(2.0 * vx * std::sin(shortest_error) / sample_distance,
+              -limits.angular, limits.angular);
+          const double horizon = std::min(simulate_ahead_time_, sample_distance / vx);
+          if (vx < execution_.minimum_translation || !execution_.allows(vx, 0., wz) ||
+            !execution_arc_clear(obstacles_, vx, 0., wz, footprint.first, footprint.second, horizon) ||
+            !walking_arc_clear(pose, vx, wz, horizon))
+          {
+            continue;
+          }
+          geometry_msgs::msg::TwistStamped command;
+          command.header = pose.header;
+          command.twist.linear.x = vx;
+          command.twist.angular.z = wz;
+          in_rotation_ = false;
+          path_turn_.reset();
+          path_updated_ = false;
+          last_angular_vel_ = wz;
+          publish_diagnostic("detour_entry", command, 0.0);
+          return command;
+        }
+      }
+    }
     if (path_updated_ || in_rotation_ || narrow) {
-      const double threshold = in_rotation_ ? disengage : engage;
+      const double threshold = in_rotation_ ? path_turn_handover_tolerance(
+        disengage, min_rotation_speed_, max_angular_accel_, control_duration_, narrow) : engage;
       const bool tracking_arc = handoff_.tracking(heading, shortest_error, disengage);
       if (path_turn_.escape() &&
         path_turn_.remaining(shortest_error, yaw) * path_turn_.direction() <= 0.07)
@@ -243,12 +335,18 @@ public:
         publish_diagnostic("escape_complete", stopped, narrow_tolerance);
         return stopped;
       }
-      if (std::abs(shortest_error) > threshold && !tracking_arc) {
+      const bool walking_arc = !in_rotation_ && !path_turn_.active() &&
+        goal_distance > approach_distance_ && continue_walking_alignment(
+          std::hypot(velocity.linear.x, velocity.linear.y), last_walking_speed_,
+          now-last_walking_time_, shortest_error, walking_heading_limit_, narrow);
+      if (std::abs(shortest_error) > threshold && !tracking_arc && !walking_arc) {
         in_rotation_ = true;
         if (auto command = path_alignment(
-            pose, velocity.angular.z, heading, yaw, now, shortest_error, disengage))
+            pose, velocity.angular.z, heading, yaw, now, shortest_error, disengage,
+            goal_distance > position_approach_distance_ + .15))
         {
-          publish_diagnostic(path_turn_.alternative() ? "alternate_align" :
+          publish_diagnostic(command->twist.linear.x > 0. ? "turn_reposition" :
+            path_turn_.alternative() ? "alternate_align" :
             narrow ? "corridor_align" : "path_align", *command, narrow_tolerance);
           return *command;
         }
@@ -276,6 +374,7 @@ public:
       // alignment on the next cycle instead of keeping a stale handover latch.
       std::lock_guard<std::mutex> lock(mutex_);
       handoff_.reset(); path_updated_ = true;
+      last_walking_speed_ = 0.;
       throw;
     }
     const double speed = std::hypot(command.twist.linear.x, command.twist.linear.y);
@@ -308,9 +407,15 @@ public:
   }
 
 private:
+  struct TurnReposition
+  {
+    double x, y, started, speed, yaw_rate, distance;
+  };
+
   std::optional<geometry_msgs::msg::TwistStamped> path_alignment(
     const geometry_msgs::msg::PoseStamped & pose, double measured_angular,
-    double heading, double yaw, double now, double shortest_error, double tolerance)
+    double heading, double yaw, double now, double shortest_error, double tolerance,
+    bool allow_reposition)
   {
     const double error = path_turn_.remaining(shortest_error, yaw);
     const bool continuing = path_turn_.active() && error * path_turn_.direction() > 0.;
@@ -334,8 +439,12 @@ private:
           return std::nullopt;
         }
       };
+    // Fresh, geometrically clear commands can still fail to move the body.
+    // After the measured progress timeout try a checked reposition/alternative
+    // instead of indefinitely repeating a forward-side turn blocked downstream.
     if (!stalled) {
       if (auto command = checked_command(error, path_turn_.escape() ? 0.07 : tolerance)) {
+        if (turn_reposition_) {turn_reposition_->distance = 0.;}
         if (!continuing && command->twist.angular.z != 0.) {
           path_turn_.start(heading, yaw, now, error);
         }
@@ -344,6 +453,13 @@ private:
       // A direction rejected by geometry did not get a chance to move.
       // Re-evaluate both sides when fresh observations arrive.
       path_turn_.reset();
+    }
+    if (allow_reposition && !path_turn_.alternative()) {
+      if (auto command = reposition_for_turn(pose, measured_angular, now, shortest_error)) {
+        path_turn_.reset();
+        last_angular_vel_ = command->twist.angular.z;
+        return command;
+      }
     }
     if (!path_turn_.alternative()) {
       const double alternate = PathAlignmentTurn::other_side(shortest_error, error);
@@ -361,8 +477,80 @@ private:
     return std::nullopt;
   }
 
+  std::optional<geometry_msgs::msg::TwistStamped> reposition_for_turn(
+    const geometry_msgs::msg::PoseStamped & pose, double measured_angular, double now,
+    double turn)
+  {
+    if (!execution_.enabled || !execution_.front_observed || execution_.half_width <= 0.) {
+      if (turn_reposition_) {turn_reposition_->distance = 0.;}
+      return std::nullopt;
+    }
+    const auto & p = pose.pose.position;
+    const auto checked = [&](double speed, double yaw_rate, double duration) {
+        return execution_.allows(speed, 0., yaw_rate) &&
+               execution_arc_clear(obstacles_, speed, 0., yaw_rate,
+                 execution_.half_length, execution_.half_width, duration) &&
+               walking_arc_clear(pose, speed, yaw_rate, duration);
+      };
+    const auto command = [&](double speed, double yaw_rate) {
+        geometry_msgs::msg::TwistStamped result;
+        result.header = pose.header;
+        result.twist.linear.x = speed;
+        result.twist.angular.z = yaw_rate;
+        return result;
+      };
+    if (turn_reposition_) {
+      auto & move = *turn_reposition_;
+      const double remaining = move.distance - std::hypot(p.x - move.x, p.y - move.y);
+      if (remaining > .025 && now - move.started < 1.8 &&
+        checked(move.speed, move.yaw_rate, remaining / move.speed))
+      {
+        return command(move.speed, move.yaw_rate);
+      }
+      move.distance = 0.;
+      return std::nullopt;
+    }
+    // Wait for the previous pivot to settle before changing to a walking gait.
+    if (std::abs(measured_angular) > .15) {return std::nullopt;}
+    const double speed = std::max(.24, execution_.minimum_translation);
+    const double direction = std::copysign(1., turn);
+    for (const double distance : {.12, .20, .28}) {
+      const double duration = distance / speed;
+      for (const double yaw_rate : {0., direction * .45, direction * .65, -direction * .45}) {
+        if (!checked(speed, yaw_rate, duration)) {continue;}
+        const double angle = yaw_rate * duration;
+        const double c = std::cos(angle), s = std::sin(angle);
+        const double dx = yaw_rate == 0. ? distance : speed * s / yaw_rate;
+        const double dy = yaw_rate == 0. ? 0. : speed * (1. - c) / yaw_rate;
+        std::vector<ObstaclePoint> at_end;
+        const double radius = std::hypot(execution_.half_length, execution_.half_width);
+        for (const auto & point : obstacles_) {
+          const double x = point.x - dx, y = point.y - dy;
+          if (x * x + y * y <= radius * radius) {
+            at_end.push_back({c * x + s * y, -s * x + c * y});
+          }
+        }
+        const double remaining_turn = std::remainder(turn - angle, full_turn);
+        // Accept only walks that open the intended pivot at the predicted endpoint.
+        // Recheck that pivot against live observations before commanding it.
+        if (!execution_arc_clear(at_end, 0., 0., remaining_turn,
+            execution_.half_length, execution_.half_width, 1.)) {continue;}
+        std::vector<ObstaclePoint> native_end;
+        for (const auto & point:execution_.native) {
+          const double x=point.x-dx,y=point.y-dy;
+          native_end.push_back({c*x+s*y,-s*x+c*y});
+        }
+        if (!execution_arc_clear(native_end,0.,0.,remaining_turn,
+            execution_.half_length+.01,execution_.half_width+.01,1.)) {continue;}
+        turn_reposition_ = TurnReposition{p.x, p.y, now, speed, yaw_rate, distance};
+        return command(speed, yaw_rate);
+      }
+    }
+    return std::nullopt;
+  }
+
   std::pair<geometry_msgs::msg::PoseStamped, geometry_msgs::msg::PoseStamped> sampled_path(
-    const geometry_msgs::msg::PoseStamped & pose, const rclcpp::Time & now)
+    const geometry_msgs::msg::PoseStamped & pose, const rclcpp::Time & now, double lookahead)
   {
     // A fixed old path start becomes irrelevant while walking between replans.
     // Sample by arc length from the closest path point, in the current frame.
@@ -378,7 +566,7 @@ private:
     }
     auto start = current_path_.poses[closest];
     auto sample = start;
-    double remaining = forward_sampling_distance_;
+    double remaining = lookahead;
     for (std::size_t i = closest + 1; i < current_path_.poses.size(); ++i) {
       const auto & next = current_path_.poses[i];
       const double length = std::hypot(next.pose.position.x - sample.pose.position.x,
@@ -403,6 +591,8 @@ private:
     const geometry_msgs::msg::TwistStamped & command, double heading_tolerance)
   {
     const double now = clock_->now().seconds();
+    last_walking_speed_ = std::hypot(command.twist.linear.x, command.twist.linear.y);
+    last_walking_time_ = now;
     if (mode == last_mode_ && now - last_diagnostic_ < 0.5) {return;}
     last_mode_ = mode; last_diagnostic_ = now;
     std::ostringstream out;
@@ -416,6 +606,10 @@ private:
   bool rotation_clear(double error,double velocity,const geometry_msgs::msg::PoseStamped & pose)
   {
     if (!execution_.allows(0.0, 0.0, velocity)) {return false;}
+    if (execution_.enabled && !execution_.pivot_clear(std::copysign(std::abs(error),velocity)))
+    {
+      return false;
+    }
     const double yaw=tf2::getYaw(pose.pose.orientation);
     for (const double offset:rotation_sweep(error,velocity,simulate_ahead_time_)) {
       const double cost=collision_checker_->footprintCostAtPose(
@@ -455,41 +649,40 @@ private:
       std::make_pair(execution_.half_length, execution_.half_width) :
       footprint_half_extents(costmap_ros_->getRobotFootprint());
     const auto limits = clearance_limits(obstacles_, footprint.first, footprint.second);
-    double vx = std::min(approach_speed_, limits.linear);
-    double wz = position_approach_yaw_rate(
-      bearing, distance, tolerance, vx, std::min(rotate_to_heading_angular_vel_, limits.angular));
-    if (std::abs(error) > angular_dist_threshold_ ||
-      approach_arc_miss(bearing, distance, vx, wz) > .9 * tolerance)
+    const double gait_speed = execution_.enabled ? execution_.minimum_translation : approach_speed_;
+    const double vx = std::min(limits.linear, approach_speed_limit(
+        distance, tolerance, position_approach_distance_, gait_speed, approach_speed_));
+    const double wz = position_approach_yaw_rate(
+      bearing, distance, tolerance, vx, std::min(0.55, limits.angular));
+    const double entry = approach_entry_time(bearing, distance, vx, wz, tolerance);
+    if (std::abs(error) > (terminal_turn_ ? angular_disengage_threshold_ : angular_dist_threshold_) ||
+      !std::isfinite(entry))
     {
       try {
-        return rotate(error, position_alignment_tolerance(error, angular_disengage_threshold_),
+        auto command = rotate(error, position_alignment_tolerance(error, angular_disengage_threshold_),
           rotate_to_heading_angular_vel_,
           pose, min_rotation_speed_);
+        terminal_turn_ = true;
+        return command;
       } catch (const RotationBlocked &) {
         return std::nullopt;
       }
     }
-    // At the last few centimetres, DWB's full trajectory horizon can favour
-    // sub-gait forward samples plus turning forever. Approach position with a
-    // usable gait command, ignoring the requested final orientation entirely.
-    const auto approach_clear = [&]() {
-        const double arc_duration = std::abs(wz) < 1.e-6 ? distance / vx : 2. * std::abs(error / wz);
-        const double duration = std::min(1.5, std::max(distance / vx, arc_duration));
-        return execution_.allows(vx, 0., wz) && walking_arc_clear(pose, vx, wz, duration);
-      };
-    if (!approach_clear()) {
-      if (!execution_.enabled || vx <= execution_.minimum_translation) {return std::nullopt;}
-      // At a slower gait the command may pass without triggering a safety
-      // reduction below the walking floor. Preserve its checked curvature.
-      wz *= execution_.minimum_translation / vx;
-      vx = execution_.minimum_translation;
-      if (!approach_clear()) {return std::nullopt;}
+    terminal_turn_ = false;
+    for (const double speed : {vx, gait_speed}) {
+      if (speed > vx) {continue;}
+      const double command_yaw = wz * speed / vx;
+      if (execution_.allows(speed, 0., command_yaw) &&
+        walking_arc_clear(pose, speed, command_yaw, entry * vx / speed))
+      {
+        geometry_msgs::msg::TwistStamped command;
+        command.header = pose.header;
+        command.twist.linear.x = speed;
+        command.twist.angular.z = command_yaw;
+        return command;
+      }
     }
-    geometry_msgs::msg::TwistStamped command;
-    command.header = pose.header;
-    command.twist.linear.x = vx;
-    command.twist.angular.z = wz;
-    return command;
+    return std::nullopt;
   }
 
   bool walking_arc_clear(
@@ -554,8 +747,11 @@ private:
   double min_final_rotation_speed_{0.50};
   double goal_hysteresis_{0.12}, goal_identity_{0.15};
   double approach_distance_{0.90}, approach_speed_{0.24};
+  double passing_speed_{0.55};
   double position_approach_distance_{0.30};
+  bool terminal_turn_{false};
   AlignmentHandoff handoff_;
+  std::optional<TurnReposition> turn_reposition_;
   std::unique_ptr<ExecutionSafety> execution_safety_;
   ExecutionContext execution_;
   Corridor corridor_;
@@ -563,6 +759,7 @@ private:
   bool corridor_enabled_{true};
   int corridor_misses_{0};
   double corridor_max_width_{1.2}, corridor_margin_{0.02}, turn_speed_limit_{1.4};
+  double walking_heading_limit_{.95}, last_walking_speed_{0.}, last_walking_time_{-1.e30};
   std::string last_mode_;
   double last_diagnostic_{-1.e30};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_;

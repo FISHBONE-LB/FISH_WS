@@ -11,9 +11,10 @@ export CMAKE_BUILD_PARALLEL_LEVEL=2
 export MAKEFLAGS=-j2
 colcon --log-base "${fluency_root}/reports/navigation_fluency_build_logs" build \
   --base-paths "${fluency_root}/ros2_ws/src/go2_navigation" \
+               "${fluency_root}/ros2_ws/src/go2_perception" \
                "${fluency_root}/ros2_ws/src/go2_lio_navigation" \
-  --packages-select go2_navigation go2_lio_navigation \
-  --allow-overriding go2_navigation go2_lio_navigation \
+  --packages-select go2_perception go2_navigation go2_lio_navigation \
+  --allow-overriding go2_perception go2_navigation go2_lio_navigation \
   --executor sequential \
   --build-base "${fluency_root}/ros2_ws/build_fluency" \
   --install-base "${fluency_root}/ros2_ws/install" \

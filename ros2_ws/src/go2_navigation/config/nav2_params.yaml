@@ -163,9 +163,10 @@ controller_server:
       goal_identity_distance: 0.15
       goal_approach_distance: 0.45
       goal_approach_speed: 0.26
-      rotation_gain: 2.2
+      passing_speed: 0.65
+      rotation_gain: 3.2
       max_transform_age: 0.5
-      max_angular_accel: 2.00
+      max_angular_accel: 2.60
       simulate_ahead_time: 1.80
       # LiDAR 里程计的角速度在刚起步时仍接近零，闭环限速会每周期
       # 都从零重新爬升，使后方目标长时间没有物理动作。开环按上一条
@@ -176,24 +177,24 @@ controller_server:
       debug_trajectory_details: true
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.65
+      max_vel_x: 0.80
       max_vel_y: 0.0
       max_vel_theta: 1.4
       # 非零候选必须跨过 Go2 能稳定形成步态的速度区间；零速仍由目标
       # 检查器直接输出，避免 0.01 m/s 一类命令让关节反复试探起步。
       min_speed_xy: 0.22
-      max_speed_xy: 0.65
+      max_speed_xy: 0.80
       # Keep pure-turn samples in the usable gait range upstream, where the
       # trajectory collision checker can account for the actual command.
       min_speed_theta: 0.50
       acc_lim_x: 0.85
       acc_lim_y: 0.0
-      acc_lim_theta: 2.00
+      acc_lim_theta: 2.60
       decel_lim_x: -1.10
       decel_lim_y: 0.0
-      decel_lim_theta: -2.20
-      # 9 x 1 x 21 = 189 candidates: 3780/s at 20 Hz, below the previous
-      # 4125/s at 15 Hz; retain the full 1.7 s collision horizon.
+      decel_lim_theta: -2.60
+      # 189 regular samples plus bounded gait/curvature supplements. Retain
+      # the full 1.7 s collision horizon when adding gentle avoidance arcs.
       vx_samples: 9
       vy_samples: 1
       vtheta_samples: 21
@@ -238,9 +239,10 @@ controller_server:
       goal_identity_distance: 0.15
       goal_approach_distance: 0.45
       goal_approach_speed: 0.26
-      rotation_gain: 2.2
+      passing_speed: 0.65
+      rotation_gain: 3.2
       max_transform_age: 0.5
-      max_angular_accel: 2.00
+      max_angular_accel: 2.60
       simulate_ahead_time: 1.80
       closed_loop: false
       rotate_to_goal_heading: false
@@ -251,7 +253,7 @@ controller_server:
       vx_std: 0.20
       vy_std: 0.0
       wz_std: 0.35
-      vx_max: 0.65
+      vx_max: 0.80
       vx_min: 0.0
       vy_max: 0.0
       wz_max: 1.4
@@ -374,15 +376,15 @@ global_costmap:
       robot_base_frame: base_link
       use_sim_time: false
       # Static-map localization keeps this false and automatically sizes to the
-      # saved map. go2_mapping.launch.py rewrites it to a 20 m rolling window so
+      # saved map. go2_mapping.launch.py rewrites it to a 16 m rolling window so
       # early online-map goals cannot fall a few cells beyond the growing map.
       rolling_window: false
-      width: 20
-      height: 20
+      width: 16
+      height: 16
       footprint: "[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]"
       footprint_padding: 0.0
       # Eight-centimetre global cells are sufficient for this footprint and
-      # reduce the 20 m rolling grid from 250k to 62.5k cells.
+      # the LIO launch retains 4 cm cells for narrow passages.
       resolution: 0.08
       transform_tolerance: 0.35
       track_unknown_space: true
@@ -458,6 +460,8 @@ planner_server:
       max_on_approach_iterations: 1000
       max_planning_time: 0.5
       cost_travel_multiplier: 3.0
+      # ExactGoalSmac2D keeps an equivalent checked route within this cost margin.
+      path_switch_cost_margin: 0.18
       use_final_approach_orientation: false
 
 smoother_server:
@@ -494,9 +498,9 @@ behavior_server:
     robot_base_frame: base_link
     transform_tolerance: 0.2
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.65
+    max_rotational_vel: 1.0
     min_rotational_vel: 0.4
-    rotational_acc_lim: 0.9
+    rotational_acc_lim: 1.5
 
 waypoint_follower:
   ros__parameters:
@@ -522,12 +526,12 @@ velocity_smoother:
     # zero every cycle and held yaw around 0.08-0.10 rad/s forever. OPEN_LOOP
     # ramps from the previously emitted command and breaks that start-up lock.
     feedback: OPEN_LOOP
-    max_velocity: [0.65, 0.0, 1.4]
+    max_velocity: [0.80, 0.0, 1.4]
     min_velocity: [0.0, 0.0, -1.4]
     # 四足步态需要比轮式底盘更柔和的速度斜坡；角向仍保持对称，避免
     # 原地旋转、反向修正以及到点收速时出现明显一顿。
-    max_accel: [0.85, 0.0, 2.00]
-    max_decel: [-1.10, 0.0, -2.20]
+    max_accel: [0.85, 0.0, 2.60]
+    max_decel: [-1.10, 0.0, -2.60]
     odom_topic: /odom
     odom_duration: 0.1
     # The controller already excludes unusable steady-state pure turns.

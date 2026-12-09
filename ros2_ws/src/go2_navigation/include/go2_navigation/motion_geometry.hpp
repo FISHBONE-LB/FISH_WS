@@ -17,7 +17,7 @@ struct ObstaclePoint
 
 struct MotionLimits
 {
-  double linear{0.65}, angular{1.4};
+  double linear{0.80}, angular{1.4};
 };
 
 // Same soft clearance policy as the final scan gate. Applying these bounds
@@ -32,15 +32,34 @@ inline MotionLimits clearance_limits(
     if (pure_turn) {
       clearance = std::min(clearance,
         std::hypot(p.x, p.y) - std::hypot(half_length, half_width) - p.radius);
-    } else if (p.x + p.radius >= -half_length && p.x - p.radius <= 1.0) {
+    } else if (p.x + p.radius >= 0.0 && p.x - p.radius <= 1.0) {
       clearance = std::min(clearance, std::hypot(
           std::max(std::abs(p.x) - half_length, 0.0),
           std::max(std::abs(p.y) - half_width, 0.0)) - p.radius);
     }
   }
   const double blend = std::clamp(
-    (clearance - (pure_turn ? 0.10 : 0.20)) / (pure_turn ? 0.22 : 0.15), 0.0, 1.0);
-  return {0.26 + 0.39 * blend, 0.65 + 0.75 * blend};
+    (clearance - (pure_turn ? 0.06 : 0.10)) / (pure_turn ? 0.14 : 0.25), 0.0, 1.0);
+  return {0.26 + 0.54 * blend, 0.65 + 0.75 * blend};
+}
+
+// Prefer an ordinary cruise speed where measured clearance permits it, or a
+// stable passing gait in a tight gap instead of an unnecessary pure pivot.
+// This is a score, never permission to exceed collision or gait constraints.
+inline double cruise_speed_cost(double speed, double clearance_limit, double preferred)
+{
+  if (clearance_limit <= 0. || preferred <= 0.) {return 0.;}
+  const double target = std::min(clearance_limit, preferred);
+  return std::max(0.0, (target-speed)/target);
+}
+
+inline bool continue_walking_alignment(
+  double measured_speed, double command_speed, double command_age,
+  double heading_error, double heading_limit, bool narrow)
+{
+  return !narrow && measured_speed >= .10 && command_speed >= .22 &&
+         command_age >= 0. && command_age <= .30 &&
+         std::abs(heading_error) <= heading_limit;
 }
 
 struct Corridor
@@ -160,7 +179,11 @@ inline double continuity_cost(
   const double yaw = std::abs(wz - previous_wz) / 1.4;
   const double reversal = wz * previous_wz < 0.0 &&
     std::min(std::abs(wz), std::abs(previous_wz)) > 0.15 ? 1.0 : 0.0;
-  return translation + yaw + reversal;
+  // Prefer a checked walking arc over dropping the gait to pivot when they
+  // otherwise score similarly. A necessary stop or pivot still stays feasible.
+  const double pivot = std::hypot(previous_x, previous_y) > 0.10 &&
+    std::hypot(vx, vy) < 1.e-5 && std::abs(wz) > 1.e-5 ? 0.45 : 0.0;
+  return translation + yaw + reversal + pivot;
 }
 
 // A quadruped needs time to establish yaw motion. Do not alternate the only
@@ -187,8 +210,50 @@ public:
     }
   }
 
+  void observed_progress(double now, double seconds)
+  {
+    if (direction_ != 0.0) {until_ = now + seconds;}
+  }
+
 private:
   double direction_{0.}, until_{0.};
+};
+
+// Command publication is not physical yaw progress. A checked but unexecuted
+// pivot must yield to another checked direction or a walking arc. Keep the
+// progress timer independent of same-goal replans and tiny yaw fluctuations.
+class PureTurnProgress
+{
+public:
+  void reset() {direction_ = 0.; stalled_ = progress_ = false;}
+  void observe(double yaw, double now)
+  {
+    progress_ = false;
+    if (direction_ == 0.) {return;}
+    if (now < last_time_ || now-last_time_ > .75) {reset(); return;}
+    last_time_ = now;
+    if (direction_*std::remainder(yaw-progress_yaw_, 2.*3.14159265358979323846) >= .08) {
+      progress_yaw_ = yaw; since_ = now; progress_ = true;
+    }
+    stalled_ = now-since_ >= 1.25;
+  }
+  void record(double vx, double vy, double wz, double yaw, double now)
+  {
+    if (std::hypot(vx,vy) > 1.e-5 || std::abs(wz) < 1.e-5) {reset(); return;}
+    if (direction_ == 0. || wz*direction_ < 0.) {
+      direction_ = std::copysign(1.,wz); progress_yaw_ = yaw;
+      since_ = last_time_ = now; stalled_ = false;
+    }
+  }
+  bool progressed() const {return progress_;}
+  bool stalled() const {return stalled_;}
+  bool permits(double vx,double vy,double wz) const
+  {
+    return !stalled_ || std::hypot(vx,vy)>1.e-5 || wz*direction_<=0.;
+  }
+private:
+  double direction_{0.},progress_yaw_{0.},since_{0.},last_time_{0.};
+  bool stalled_{false},progress_{false};
 };
 
 class AlignmentHandoff

@@ -74,8 +74,29 @@ public:
     for (double x : {minimum_, minimum_ + 0.02, minimum_ + 0.04}) {
       if (x < low - 1.e-5 || x > high + 1.e-5 ||
         (k.getMaxSpeedXY() >= 0.0 && x > k.getMaxSpeedXY() + 1.e-5)) {continue;}
-      for (double theta : {-.65, -.52, -.39, -.26, -.13, 0., .13, .26, .39, .52, .65}) {
+      for (double theta : {-.65, -.52, -.39, -.26, -.13, -.08, -.04,
+                          0., .04, .08, .13, .26, .39, .52, .65}) {
         append(x, theta);
+      }
+    }
+    // Preserve a measured walking arc and nearby curvatures between uniform
+    // samples. Re-selecting only coarse yaw bins can turn a gentle avoidance
+    // curve into alternating straight/pivot commands. All these samples pass
+    // the same gait critic, execution check and trajectory collision scoring.
+    if (std::isfinite(current.x) && std::isfinite(current.theta) &&
+      current.x >= minimum_ && current.x >= low && current.x <= high &&
+      (k.getMaxSpeedXY() < 0.0 || current.x <= k.getMaxSpeedXY()))
+    {
+      // A small speed/curvature neighbourhood bridges the coarse velocity
+      // grid. Preserve turning radius while gently accelerating/decelerating;
+      // all added samples still receive full trajectory and execution checks.
+      for (double delta : {-.04, 0., .04}) {
+        const double x = current.x + delta;
+        if (x < minimum_ || x < low || x > high ||
+          (k.getMaxSpeedXY() >= 0.0 && x > k.getMaxSpeedXY())) {continue;}
+        for (double offset : {-.08, -.04, 0., .04, .08}) {
+          append(x, current.theta * x / current.x + offset);
+        }
       }
     }
     // A tight turn can pass the braking check only near the gait minimum.

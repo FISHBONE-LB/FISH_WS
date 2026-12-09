@@ -109,7 +109,7 @@ class Dashboard(QMainWindow):
     def _get_navigation_page(self):
         if not hasattr(self, 'navigation_page'):
             from go2_ui.navigation.navigation_page import NavigationPage
-            self.navigation_page = NavigationPage(self)
+            self.navigation_page = NavigationPage(self, camera_preview=self.main_panel.video_widget.preview_frame)
             self.navigation_page.setMinimumSize(940, 540)
             self.navigation_scroll = QScrollArea()
             self.navigation_scroll.setWidgetResizable(True)

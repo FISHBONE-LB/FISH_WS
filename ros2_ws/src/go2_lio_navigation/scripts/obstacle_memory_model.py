@@ -191,6 +191,20 @@ def clearing_delta(geometry,rays,pose,stamp,previous_stamp,clear_window=4.,
             direct_free[selected]|=ray_free
             support[selected]=primary_support[selected]|ray_support
             free[selected]=(free[selected]|ray_free)&~support[selected]
+        # The native raw scan often still sees behind a removed obstacle
+        # when the filtered cloud has too few returns to classify the floor.
+        # Outside the close-body band require multiple full 3-D crossings.
+        # No ground or column inference is used in this larger region.
+        native_radius = np.where(dynamic,MOVING_CLEAR_RADIUS,FAST_CLEAR_RADIUS)
+        outer = np.flatnonzero((body_distance_sq > UNITREE_NEAR_CLEAR_RADIUS**2) &
+                               (body_distance_sq <= native_radius**2) & ~support)
+        if len(outer):
+            rows = geometry[outer]
+            ray_free, ray_support = near_rays.classify_many(
+                rows[:, :2], rows[:, 5], rows[:, 6], minimum_crossings=3)
+            direct_free[outer] |= ray_free
+            support[outer] |= ray_support
+            free[outer] = (free[outer] | ray_free) & ~support[outer]
     since=geometry[:,3].copy();count=geometry[:,4].copy()
     reset=np.isfinite(since)&(stamp-since>clear_window)
     if stamp-previous_stamp>max_gap:reset[:]=True
@@ -273,7 +287,7 @@ class RayEvidence:
         low[narrow],high[narrow]=mid-.025,mid+.025
         return [(float(a),float(b)) if ok else None for a,b,ok in zip(low,high,valid)]
 
-    def classify_many(self,xy,low,high,near_ground_plane=None):
+    def classify_many(self,xy,low,high,near_ground_plane=None,minimum_crossings=1):
         """Return independent free-ray and occupied-support evidence.
 
         Filter distance, height and angular visibility before expanding ray
@@ -345,7 +359,14 @@ class RayEvidence:
         shadow=short&(z>low[cells]-.01)&(z<high[cells]+.01)
         blocked[cells[shadow]]=True
         good=(projected>0.)&beyond&(z>low[cells]+.01)&(z<high[cells]-.01)
-        result[cells[good]]=True
+        if minimum_crossings == 1:
+            result[cells[good]]=True
+        else:
+            # A group of duplicate endpoints on a single beam is one crossing.
+            directions = np.column_stack((cells[good], np.rint(difference[good] / .002),
+                np.rint((z[good] - self.origin[2]) / (projected[good] * .002)))).astype(np.int64)
+            distinct = np.unique(directions, axis=0)
+            result = np.bincount(distinct[:, 0], minlength=count) >= minimum_crossings
         return result&~blocked,supported
 
     def clears_many(self,xy,low,high):

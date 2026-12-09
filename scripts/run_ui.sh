@@ -4,6 +4,13 @@ set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 project_root="$(cd -- "${script_dir}/.." && pwd)"
 
+# Layout preview/help do not need ROS, audio preparation, or the device lock.
+for ui_arg in "$@"; do
+  if [[ "${ui_arg}" == "--preview" || "${ui_arg}" == "--help" || "${ui_arg}" == "-h" ]]; then
+    exec /usr/bin/python3 "${project_root}/go2_jiaohu/main.py" "$@"
+  fi
+done
+
 # 文件描述符会随最后的 exec 传给 Python；UI 退出后锁自动释放。
 # 这样重复执行 run_ui.sh 不会再创建第二套摄像头、语音和 ROS 功能进程。
 if command -v flock >/dev/null 2>&1; then

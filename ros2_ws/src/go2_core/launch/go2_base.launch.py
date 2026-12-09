@@ -65,7 +65,7 @@ def generate_launch_description():
         ('localization_guard_enabled', 'false', 'Block motion while external localization is invalid'),
         ('localization_valid_topic', '/lio/localization_valid', 'External localization health topic'),
         ('cmd_vel_deadband', '0.005', 'Velocity values below this magnitude are zero'),
-        ('max_linear_command', '0.70', 'Maximum absolute forward velocity sent to Go2'),
+        ('max_linear_command', '0.80', 'Maximum absolute forward velocity sent to Go2'),
         ('max_lateral_command', '0.30', 'Maximum absolute lateral velocity sent to Go2'),
         ('max_angular_command', '1.00', 'Maximum absolute yaw velocity sent to Go2'),
         ('min_pure_rotation_command', '0.0',

@@ -80,6 +80,10 @@ PointCloudToLaserScanNode::PointCloudToLaserScanNode(const rclcpp::NodeOptions &
     "queue_size", static_cast<int>(std::thread::hardware_concurrency()));
   min_height_ = this->declare_parameter("min_height", 0.08);
   max_height_ = this->declare_parameter("max_height", 1.00);
+  self_filter_front_x_=this->declare_parameter("self_filter_front_x",.19);
+  if (!std::isfinite(self_filter_front_x_) || self_filter_front_x_<0. || self_filter_front_x_>.38) {
+    throw std::invalid_argument("self_filter_front_x must stay within the protected body [0, .38]");
+  }
   angle_min_ = this->declare_parameter("angle_min", -M_PI);
   angle_max_ = this->declare_parameter("angle_max", M_PI);
   angle_increment_ = this->declare_parameter("angle_increment", M_PI / 180.0);
@@ -91,6 +95,7 @@ PointCloudToLaserScanNode::PointCloudToLaserScanNode(const rclcpp::NodeOptions &
   ground_filter_enabled_ = this->declare_parameter("ground_filter_enabled", false);
   require_ground_for_scan_ = this->declare_parameter("require_ground_for_scan", false);
   observed_free_space_only_ = this->declare_parameter("observed_free_space_only", false);
+  height_in_intensities_ = this->declare_parameter("height_in_intensities", false);
   ground_clearance_ = this->declare_parameter("ground_clearance", 0.10);
   obstacle_height_ = this->declare_parameter("obstacle_height_above_ground", 1.3);
   // A 3-D lidar often contributes only one or two returns from a low object to
@@ -204,6 +209,11 @@ void PointCloudToLaserScanNode::cloudCallback(
   // determine amount of rays to create
   uint32_t ranges_size = std::ceil(
     (scan_msg->angle_max - scan_msg->angle_min) / scan_msg->angle_increment);
+  if (height_in_intensities_) {
+    // Internal Go2 scans carry the nearest actual endpoint's measured
+    // height above fitted ground. Generated bridge/spread rays stay NaN.
+    scan_msg->intensities.assign(ranges_size,std::numeric_limits<float>::quiet_NaN());
+  }
 
   // determine if laserscan rays with no obstacle data will evaluate to infinity or max_range
   if (observed_free_space_only_) {
@@ -359,10 +369,10 @@ void PointCloudToLaserScanNode::cloudCallback(
     if (!std::isfinite(*iter_x) || !std::isfinite(*iter_y) || !std::isfinite(*iter_z)) {
       continue;
     }
-    if (ground_filter_enabled_ && *iter_x > -0.40 && *iter_x < 0.19 &&
-      std::abs(*iter_y) < 0.24)
+    if (ground_filter_enabled_ && own_body_return(*iter_x,*iter_y,self_filter_front_x_))
     {
-      // HAP origin is x=0.14 m: retain observations 5 cm ahead of the sensor.
+      // The default HAP boundary is .14+.05 m. Native Unitree uses its own
+      // measured .28216 m origin; do not interpret own front returns as walls.
       continue;  // rear and side self-return exclusion remains unchanged
     }
     if (!ground_filter_enabled_ && (*iter_z > max_height_ || *iter_z < min_height_)) {
@@ -403,8 +413,10 @@ void PointCloudToLaserScanNode::cloudCallback(
     const auto index = static_cast<std::size_t>(
       (angle - scan_msg->angle_min) / scan_msg->angle_increment);
     if (index < scan_msg->ranges.size()) {
+      double point_height = std::numeric_limits<double>::quiet_NaN();
       if (ground_filter_enabled_ && have_ground) {
         const double height = ground_.height(Eigen::Vector3d(*iter_x, *iter_y, *iter_z));
+        point_height = height;
         if (height < ground_clearance_) {
           if (height>=-.08 && ground_observation_supported && observed_free_space_only_ &&
             std::isnan(scan_msg->ranges[index])) {
@@ -419,6 +431,7 @@ void PointCloudToLaserScanNode::cloudCallback(
       }
       if (std::isnan(scan_msg->ranges[index]) || range < scan_msg->ranges[index]) {
         scan_msg->ranges[index] = range;
+        if (height_in_intensities_) {scan_msg->intensities[index]=point_height;}
       }
       if (collect_obstacles && !unclassified) {
         observed_obstacles.push_back({*iter_x, *iter_y, *iter_z});
@@ -529,6 +542,9 @@ void PointCloudToLaserScanNode::cloudCallback(
         range < scan_msg->ranges[target])
       {
         scan_msg->ranges[target] = range;
+        if (height_in_intensities_) {
+          scan_msg->intensities[target]=std::numeric_limits<float>::quiet_NaN();
+        }
       }
     }
   }

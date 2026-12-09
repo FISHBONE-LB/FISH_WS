@@ -7,6 +7,7 @@ from launch_ros.actions import Node, SetRemap
 from ament_index_python.packages import get_package_share_directory
 from nav2_common.launch import RewrittenYaml
 from go2_navigation.terrain_profiles import (
+    LIO_GLOBAL_INFLATION_RADIUS,
     outdoor_nav2_rewrites,
     uses_rough_terrain_navigation,
 )
@@ -26,16 +27,27 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
     selected_bt = nav_to_pose_mppi_bt if controller_mode == 'mppi' else nav_to_pose_bt
     selected_controller = 'FollowPathMPPI' if controller_mode == 'mppi' else 'FollowPath'
     if lio_mode:
+        planner_frequency = 5.0
         tree = ET.parse(selected_bt)
         for item in tree.iter('LatestGoalPose'):
             item.set('anchor_frame', 'odom_lio')
-        tree.find('.//RateController').set('hz', '4.0')
+        tree.find('.//RateController').set('hz', str(planner_frequency))
         recovery = tree.find(".//RecoveryNode[@name='NavigateRecovery']")
-        # Check the rebuilt map sooner while keeping the tree's retry limit.
-        fallback = recovery.find('ReactiveFallback')
-        fallback.remove(fallback.find('Wait'))
-        delay = ET.SubElement(fallback, 'Delay', delay_msec='400')
-        ET.SubElement(delay, 'AlwaysSuccess')
+        pipeline = recovery.find('PipelineSequence')
+        planning = pipeline.find('RateController/Sequence')
+        exact = planning.find('.//ComputePathToPose')
+        exact_parent = next(parent for parent in planning.iter() if exact in list(parent))
+        exact_parent.remove(exact)
+        choose_path = ET.SubElement(exact_parent, 'Fallback')
+        choose_path.append(exact)
+        staging = ET.SubElement(choose_path, 'ComputePathToPose', exact.attrib)
+        staging.set('planner_id', 'BlockedGoalStaging')
+        ET.SubElement(pipeline, 'PathEndsAtGoal', path='{path}', goal='{planning_goal}')
+        ET.SubElement(pipeline, 'GoalReached', goal='{planning_goal}',
+                      global_frame='odom_lio', robot_base_frame='base_link')
+        # Keep the shared bounded wait/checked-turn recovery. Replacing it
+        # with a 200 ms success delay retried occupied exact/staging goals
+        # repeatedly and could never turn out of a stalled heading.
         with tempfile.NamedTemporaryFile(mode='wb', prefix='go2_anchored_goal_',
                                          suffix='.xml', delete=False) as stream:
             tree.write(stream, encoding='utf-8', xml_declaration=True)
@@ -54,7 +66,7 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
         # Smac2D uses the inscribed radius for 2D collision costs. A zero
         # global radius can route directly beside a person where the final
         # rectangular gate must stop. Only the existing physical width becomes
-        # a hard band; the 18 cm outer inflation remains a soft preference.
+        # a hard band. The wider inflation beyond it is a soft preference.
         global_map = selected_params['global_costmap']['global_costmap']['ros__parameters']
         global_map['footprint'] = str([
             [front, half_width], [front, -half_width],
@@ -63,22 +75,29 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
         # Preserve a usable centreline between 50 cm walls after the 35 cm
         # hard clearance band is rasterized, even when the walls straddle cells.
         global_map['resolution'] = 0.04
+        inflation = global_map['inflation_layer']
+        inflation['inflation_radius'] = max(
+            float(inflation['inflation_radius']), LIO_GLOBAL_INFLATION_RADIUS)
         controller = selected_params['controller_server']['ros__parameters'][selected_controller]
         if controller_mode == 'dwb':
             # The immediate path can turn away from the final goal to pass a
             # person. Prefer tracking that detour to closing the goal distance.
-            controller.update({
-                'angular_dist_threshold': 0.55,
-                'corridor_alignment': True,
-                'corridor_max_width': 0.70,
-                'PathAlign.forward_point_distance': 0.45,
-                'PathAlign.scale': 16.0,
-                'PathDist.scale': 24.0,
-                'GoalDist.scale': 12.0,
-            })
-        # Keep action polling from consuming most of a 250 ms replan period.
-        selected_params['bt_navigator']['ros__parameters']['bt_loop_duration'] = 50
-        selected_params['planner_server']['ros__parameters']['expected_planner_frequency'] = 4.0
+            from go2_navigation.terrain_profiles import lio_dwb_tuning
+            controller.update(lio_dwb_tuning())
+        # Keep action polling below the 200 ms replan period.
+        navigator = selected_params['bt_navigator']['ros__parameters']
+        navigator['bt_loop_duration'] = 50
+        # The controller still owns the exact arrival radius. The secondary
+        # BT check guards a stage-to-goal race against a fresh odometry sample.
+        navigator['goal_reached_tol'] = selected_params['controller_server'][
+            'ros__parameters']['goal_checker']['xy_goal_tolerance'] + .025
+        planner = selected_params['planner_server']['ros__parameters']
+        planner['expected_planner_frequency'] = planner_frequency
+        planner['GridBased']['plugin'] = 'go2_navigation::ExactGoalSmac2D'
+        # Widen the checked path where the existing grid shows spare room.
+        planner['GridBased']['preferred_clearance'] = 0.60
+        planner['planner_plugins'] = ['GridBased', 'BlockedGoalStaging']
+        planner['BlockedGoalStaging'] = dict(planner['GridBased'], stage_at_occupied_goal=True)
         controller.update({
             'execution_safety.enabled': True,
             'execution_safety.point_model': (front, rear, half_width) == (0., 0., 0.),
@@ -87,6 +106,8 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             'execution_safety.body_half_width': half_width,
             'execution_safety.minimum_translation': controller.get('gait_min_translation', .22),
             'execution_safety.raw_sensor_x': float(LaunchConfiguration('sensor_x').perform(context)),
+            'execution_safety.unitree_constraints_required':
+                LaunchConfiguration('lidar_source').perform(context)=='unitree',
         })
     with tempfile.NamedTemporaryFile(mode='w', prefix='go2_selected_controller_',
                                      suffix='.yaml', delete=False) as stream:
@@ -100,10 +121,10 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
         # static SLAM layer, but use a robot-centred window while mapping.
         rewrites.update({
             'global_costmap.global_costmap.ros__parameters.rolling_window': 'true',
-            # 20 m rolling window covers local online mapping goals while using
-            # less than half the cells of the old 30 m window at 4 cm resolution.
-            'global_costmap.global_costmap.ros__parameters.width': '20',
-            'global_costmap.global_costmap.ros__parameters.height': '20',
+            # A 16 m window retains 8 m of goal reach per side while reducing
+            # 4 cm grid work by 36 percent relative to the previous 20 m field.
+            'global_costmap.global_costmap.ros__parameters.width': '16',
+            'global_costmap.global_costmap.ros__parameters.height': '16',
         })
     if uses_rough_terrain_navigation(terrain_mode):
         rewrites.update(outdoor_nav2_rewrites())
@@ -129,8 +150,6 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
                 '/traversability/global',
             'global_costmap.global_costmap.ros__parameters.static_layer.subscribe_to_updates':
                 'false',
-            'planner_server.ros__parameters.GridBased.plugin':
-                'go2_navigation::ExactGoalSmac2D',
             'behavior_server.ros__parameters.global_frame': 'odom_lio',
         })
         if LaunchConfiguration('use_obstacle_memory').perform(context).lower() == 'true':
@@ -143,11 +162,11 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
                     'go2_navigation::CurrentObstacleLayer',
                 'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.clearing': 'false',
                 'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.clearing': 'false',
-                # Nav2 treats zero as "keep the last scan indefinitely". Match
-                # the LIO safety scan timeout so a stalled source stops adding
-                # old marks. Persistent geometry remains in obstacle_memory.
-                'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.25',
-                'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.25',
+                # Keep just the newest scan. A fresh scan replaces its old
+                # marks immediately, and the separate update-rate watchdog
+                # still reports a stalled sensor. Memory owns blind geometry.
+                'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0',
+                'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0',
                 'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.expected_update_rate': '0.25',
                 'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.expected_update_rate': '0.25',
                 'local_costmap.local_costmap.ros__parameters.traversability_layer.map_topic':
@@ -225,6 +244,7 @@ def generate_launch_description():
     ld.add_action(DeclareLaunchArgument('params_file', default_value=nav2_config))
     ld.add_action(DeclareLaunchArgument('autostart', default_value='true'))
     ld.add_action(DeclareLaunchArgument('use_obstacle_memory', default_value='true'))
+    ld.add_action(DeclareLaunchArgument('lidar_source',default_value='hap',choices=['hap','unitree']))
     ld.add_action(DeclareLaunchArgument(
         'use_composition', default_value='true',
         description='Run Nav2 servers in one isolated component container'))

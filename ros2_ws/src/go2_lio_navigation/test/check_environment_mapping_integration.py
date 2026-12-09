@@ -12,13 +12,14 @@ import time
 
 import numpy as np
 import rclpy
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import OccupancyGrid, Path as NavPath
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2,PointField
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
+from tf2_ros import StaticTransformBroadcaster
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from environment_mapper import cloud_message, xyz_from_cloud  # noqa: E402
@@ -33,6 +34,16 @@ class Fixture(Node):
         self.path = self.create_publisher(NavPath, '/loop_closure/corrected_path', latched)
         self.body = self.create_publisher(
             PointCloud2, '/cloud_registered_body', qos_profile_sensor_data)
+        self.preview = self.create_publisher(
+            PointCloud2, '/cloud_registered', qos_profile_sensor_data)
+        self.transforms = StaticTransformBroadcaster(self)
+        static_frames = []
+        for parent, child in [('map', 'odom_lio'), ('odom_lio', 'livox_frame')]:
+            transform = TransformStamped()
+            transform.header.frame_id, transform.child_frame_id = parent, child
+            transform.transform.rotation.w = 1.
+            static_frames.append(transform)
+        self.transforms.sendTransform(static_frames)
         self.grid = self.surface = self.cloud = None
         self.create_subscription(OccupancyGrid, '/mapping/environment_map', self.on_grid, latched)
         self.create_subscription(PointCloud2, '/mapping/terrain_surface', self.on_surface, latched)
@@ -92,13 +103,23 @@ def main():
         fixture.valid.publish(Bool(data=True))
         fixture.until(lambda: fixture.body.get_subscription_count() > 0)
         points = np.array([[0.82 + i*0.30, 0.02 + j*0.30 + dy, -0.78]
-                           for i in range(3) for j in range(3) for dy in (0.0, 0.10)],
+                           for i in range(3) for j in range(3) for dy in (0.0, 0.04)],
                           dtype=np.float32)
         first = fixture.get_clock().now().to_msg()
         fixture.publish_frame([(first, 0.0)], first, points)
         fixture.until(lambda: fixture.surface is not None and fixture.surface.width >= 9)
         assert np.allclose(xyz_from_cloud(fixture.surface)[:, 2], -0.78)
         print('PASS real-height terrain publication', flush=True)
+        # New scans use the independent live display; they must not rasterize
+        # the full reference history again between keyframes.
+        reference_stamp = fixture.grid.header.stamp
+        deadline = time.monotonic()+.7
+        while time.monotonic() < deadline:
+            fixture.preview.publish(cloud_message(
+                points, fixture.get_clock().now().to_msg(), 'odom_lio'))
+            rclpy.spin_once(fixture, timeout_sec=.04)
+        assert fixture.grid.header.stamp == reference_stamp
+        print('PASS fresh live scans do not rebuild unchanged reference history', flush=True)
         second = fixture.get_clock().now().to_msg()
         fixture.publish_frame([(first, 0.0), (second, 2.0)], second, points)
         fixture.until(lambda: fixture.cloud is not None and

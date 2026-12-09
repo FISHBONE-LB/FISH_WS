@@ -68,11 +68,35 @@ inline bool execution_arc_clear(
 
 struct ExecutionContext
 {
-  bool enabled{false}, ready{false};
-  double half_length{0.0}, half_width{0.0}, scan_age{0.0};
+  bool enabled{false}, ready{false}, front_observed{false};
+  double half_length{0.0}, half_width{0.0}, scan_age{0.0}, native_age{0.0};
   double response_time{.20}, approach_time{1.20}, minimum_translation{.22};
   double near_guard_start{0.0}, near_guard_end{0.0}, near_guard_half_width{0.0};
-  std::vector<ObstaclePoint> raw, memory, points;
+  std::vector<ObstaclePoint> raw, memory, native, points;
+
+  bool pivot_clear(double angle) const
+  {
+    return std::isfinite(angle) &&
+           execution_arc_clear(points,0.,0.,angle,half_length,half_width,1.) &&
+           execution_arc_clear(native,0.,0.,angle,half_length+.01,half_width+.01,1.);
+  }
+
+  void discard_points_outside_command_horizon(double max_speed, double max_yaw)
+  {
+    const double braking = scan_age + .25 + .5 * std::max(max_speed / .90, max_yaw / 1.50);
+    const double horizon = std::max(braking, scan_age + response_time + approach_time);
+    const double extent = std::max(std::hypot(half_length+.01, half_width+.01),
+      std::hypot(std::max(std::abs(near_guard_start), std::abs(near_guard_end)),
+      near_guard_half_width));
+    const double radius = extent + max_speed * horizon + 1.e-6;
+    const auto outside = [radius](const ObstaclePoint & p) {
+        return std::hypot(p.x, p.y) > radius;
+      };
+    for (auto * observations : {&raw, &memory, &native, &points}) {
+      observations->erase(std::remove_if(observations->begin(), observations->end(), outside),
+        observations->end());
+    }
+  }
 
   bool allows(double vx, double vy, double wz) const
   {
@@ -83,6 +107,13 @@ struct ExecutionContext
     const double speed = std::hypot(vx, vy);
     const double braking = scan_age + .25 + .5 * std::max(speed / .90, std::abs(wz) / 1.50);
     if (!execution_arc_clear(points, vx, vy, wz, half_length, half_width, braking)) {
+      return false;
+    }
+    // Match UnitreeNearGuard's measured returns and 1 cm measurement margin.
+    // Previously these returns could reject a command only AFTER DWB selected
+    // it, so the same physically unexecutable walking/turning arc kept winning.
+    const double native_braking = native_age+.25+.5*std::max(speed/.90,std::abs(wz)/1.50);
+    if (!execution_arc_clear(native,vx,vy,wz,half_length+.01,half_width+.01,native_braking)) {
       return false;
     }
     // Sweep the projected counterpart of the raw HAP stop region as well.
@@ -155,6 +186,39 @@ public:
       throw std::runtime_error("Invalid HAP position for the predicted near-contact guard");
     }
     const auto qos = rclcpp::SensorDataQoS().keep_last(1);
+    nav2_util::declare_parameter_if_not_declared(
+      node, prefix+"unitree_constraints_required", rclcpp::ParameterValue(false));
+    native_required_ = node->get_parameter(prefix+"unitree_constraints_required").as_bool();
+    if (native_required_) {
+      native_sub_ = node->create_subscription<sensor_msgs::msg::PointCloud2>(
+        "/safety/native_near_constraints",qos,
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr m) {
+          std::lock_guard<std::mutex> lock(mutex_);
+          native_supported_=false; native_points_.clear(); native_evidence_age_=0.;
+          native_frame_=m->header.frame_id;
+          native_stamp_=rclcpp::Time(m->header.stamp).seconds();native_received_=steady();
+          if (native_frame_=="unavailable" || m->height!=1 || m->point_step<12 ||
+            m->data.size()<static_cast<std::size_t>(m->width)*m->point_step) {return;}
+          int ox=-1,oy=-1,oa=-1;
+          for (const auto & f:m->fields) {
+            if (f.datatype!=sensor_msgs::msg::PointField::FLOAT32 || f.count!=1 ||
+              f.offset+4>m->point_step) {continue;}
+            if (f.name=="x") {ox=f.offset;}
+            if (f.name=="y") {oy=f.offset;}
+            if (f.name=="evidence_age") {oa=f.offset;}
+          }
+          if (ox<0 || oy<0 || oa<0) {return;}
+          for (std::size_t i=0;i<m->width;++i) {
+            const auto * data=m->data.data()+i*m->point_step;
+            const double x=read_float(data+ox,m->is_bigendian);
+            const double y=read_float(data+oy,m->is_bigendian);
+            const double age=read_float(data+oa,m->is_bigendian);
+            if (!std::isfinite(x)||!std::isfinite(y)||!std::isfinite(age)||age<0.||age>.35) {return;}
+            native_points_.push_back({x,y}); native_evidence_age_=std::max(native_evidence_age_,age);
+          }
+          native_supported_=true;
+        });
+    }
     scan_sub_ = node->create_subscription<sensor_msgs::msg::LaserScan>(
       "/scan_safety", qos, [this](sensor_msgs::msg::LaserScan::ConstSharedPtr m) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -163,12 +227,18 @@ public:
         scan_stamp_ = rclcpp::Time(m->header.stamp).seconds();
         scan_received_ = steady();
         if (!scan_supported_) {return;}
+        unsigned int front_beams = 0;
         for (std::size_t i = 0; i < m->ranges.size(); ++i) {
           const double r = m->ranges[i], angle = m->angle_min + i * m->angle_increment;
-          if (std::isfinite(r) && r >= m->range_min && r <= m->range_max) {
+          const bool hit = std::isfinite(r) && r >= m->range_min && r <= m->range_max;
+          if (hit) {
             scan_points_.push_back({r * std::cos(angle), r * std::sin(angle)});
           }
+          if (std::abs(angle) <= .35 && (hit || (std::isinf(r) && r > 0.0))) {
+            ++front_beams;
+          }
         }
+        front_observed_ = front_beams >= 2;
       });
     memory_sub_ = node->create_subscription<sensor_msgs::msg::PointCloud2>(
       "/safety/remembered_obstacles", qos, [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr m) {
@@ -211,6 +281,13 @@ public:
     result.ready = scan_supported_ && memory_supported_ && memory_frame_ == frame &&
       scan_age >= -.1 && scan_age <= .35 && receive_now - scan_received_ <= .35 &&
       memory_age >= -.05 && memory_age <= .75 && receive_now - memory_received_ <= .75;
+    const double native_snapshot_age=now-native_stamp_;
+    if (native_required_) {
+      result.ready=result.ready && native_supported_ && native_frame_==frame &&
+        native_snapshot_age>=-.05 && native_snapshot_age<=.20 &&
+        receive_now-native_received_<=.20;
+      result.native_age=std::max(0.,native_snapshot_age)+native_evidence_age_+.10;
+    }
     result.half_length = half_length_; result.half_width = half_width_;
     result.minimum_translation = minimum_;
     result.near_guard_start = near_guard_start_;
@@ -219,14 +296,22 @@ public:
     // Reserve one control/transport interval beyond the current scan age.
     result.scan_age = std::max(0.0, scan_age) + .10;
     if (!result.ready) {return result;}
+    result.front_observed = front_observed_;
     result.raw = scan_points_;
     const double c = std::cos(yaw), s = std::sin(yaw);
     for (const auto & p : memory_points_) {
       const double dx = p.x - x, dy = p.y - y;
       result.memory.push_back({c * dx + s * dy, -s * dx + c * dy});
     }
+    if (native_required_) {
+      for (const auto & p:native_points_) {
+        const double dx=p.x-x,dy=p.y-y;
+        result.native.push_back({c*dx+s*dy,-s*dx+c*dy});
+      }
+    }
     result.points = result.raw;
     result.points.insert(result.points.end(), result.memory.begin(), result.memory.end());
+    result.points.insert(result.points.end(), result.native.begin(), result.native.end());
     return result;
   }
 
@@ -243,6 +328,11 @@ private:
   }
   rclcpp::Clock::SharedPtr clock_;
   bool enabled_{false}, scan_supported_{false}, memory_supported_{false};
+  bool front_observed_{false};
+  bool native_required_{false},native_supported_{false};
+  double native_stamp_{-1.e30},native_received_{-1.e30},native_evidence_age_{0.};
+  std::string native_frame_;
+  std::vector<ObstaclePoint> native_points_;
   double half_length_{0.0}, half_width_{0.0}, minimum_{.22};
   double near_guard_start_{0.0}, near_guard_end_{0.0}, near_guard_half_width_{0.0};
   double scan_stamp_{-1.e30}, memory_stamp_{-1.e30};
@@ -252,6 +342,7 @@ private:
   std::vector<ObstaclePoint> scan_points_, memory_points_;
   rclcpp::Subscription<sensor_msgs::msg::LaserScan>::SharedPtr scan_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr memory_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr native_sub_;
 };
 }  // namespace go2_navigation
 #endif  // GO2_NAVIGATION__EXECUTION_SAFETY_HPP_

@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>高德卫星地图</title>
+<style>
+html,body{width:100%;height:100%;margin:0;background:#0c1923;overflow:hidden}
+body{display:flex;flex-direction:column}#map{width:100%;flex:1;min-height:0}
+#attribution{display:flex;align-items:center;gap:2px;flex:none;padding:2px;background:#000}
+#attribution:empty{display:none}
+#attribution .amap-logo,#attribution .amap-copyright{position:static!important;margin:0!important;float:none!important;zoom:.2;background-color:#000!important}
+#attribution .amap-logo{flex:none;width:73px!important;height:auto!important;line-height:0}
+#attribution .amap-logo img{width:73px!important;height:auto!important}
+#attribution .amap-copyright{flex:1;min-width:0;min-height:16px;font-size:9px!important;line-height:12px!important;white-space:normal!important;overflow-wrap:anywhere;background-size:contain!important;background-repeat:no-repeat!important;background-position:left center!important}
+body{font:12px sans-serif;color:#dce7f3}#notice{position:absolute;z-index:100;left:5px;top:5px;max-width:calc(100% - 82px);padding:4px 6px;border-radius:4px;background:#101b2ae8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#tools{position:absolute;z-index:101;right:5px;top:5px;display:grid;grid-template-columns:repeat(2,27px);gap:3px}
+button{border:1px solid #345468;background:#101b2aee;color:#dce7f3;border-radius:4px;cursor:pointer;width:27px;height:25px;font-size:16px}
+.reference{padding:3px 5px;border-radius:4px;background:#101b2aeb;color:#8ff0cf;white-space:nowrap;font-size:11px}
+</style></head><body><div id="map"></div><div id="attribution" class="amap-container"></div><div id="notice">正在加载卫星地图…</div>
+<div id="tools"><button id="plus" title="放大">+</button><button id="minus" title="缩小">−</button><button id="locate" title="网络大致位置">⌖</button><button id="retry" title="重新加载">↻</button></div>
+<script>
+'use strict';
+const config=__MAP_CONFIG__;
+window._AMapSecurityConfig={serviceHost:location.origin+'/_AMapService'};
+let map,reference,locationTimer,mapReady=false,locationText='网络大致位置';
+function report(state,message){
+ document.getElementById('notice').textContent=message;
+ document.getElementById('notice').title=message;
+ document.title='AMAP_STATUS:'+JSON.stringify({state:state,message:message});
+}
+function mark(position,text){
+ if(reference)map.remove(reference);
+ reference=new AMap.Marker({position:position,anchor:'bottom-center'});
+ if(text){
+  const label=document.createElement('span');
+  label.className='reference';label.textContent=text;
+  reference.setLabel({direction:'bottom',content:label.outerHTML});
+ }
+ map.add(reference);
+}
+function locationStatus(text){
+ locationText=text;
+ report(mapReady?'ready':'loading',text+(mapReady?'':' · 正在加载影像…'));
+}
+function restoreReference(){
+ map.setZoomAndCenter(config.zoom,config.center);
+ mark(config.center);
+ locationStatus(config.locationLabel);
+}
+function placeAttribution(){
+ const footer=document.getElementById('attribution');
+ const nodes=document.querySelectorAll('#map .amap-logo,#map .amap-copyright');
+ if(!nodes.length)return;
+ nodes.forEach(function(node){footer.appendChild(node);});
+ // Inform the SDK after the footer takes its own space below the imagery.
+ requestAnimationFrame(function(){window.dispatchEvent(new Event('resize'));});
+}
+function locate(){
+ report('locating','正在获取网络大致位置…');
+ clearTimeout(locationTimer);
+ locationTimer=setTimeout(function(){locationStatus('网络定位未成功 · 可双击设置参考点');},12000);
+ AMap.plugin('AMap.CitySearch',function(){
+  new AMap.CitySearch().getLocalCity(function(status,result){
+   clearTimeout(locationTimer);
+   if(status==='complete'&&result&&result.bounds&&typeof result.bounds.getCenter==='function'){
+    const center=result.bounds.getCenter();
+    map.setZoomAndCenter(config.zoom,center);
+    mark(center,'网络大致位置');
+    const city=typeof result.city==='string'?result.city:'当前城市';
+    locationStatus(city+' · IP城市级大致位置');
+   }else{locationStatus('定位未成功 · 可双击设置参考点');}
+  });
+ });
+}
+window.onAMapLoaded=function(){
+ try{
+  map=new AMap.Map('map',{viewMode:'2D',zoom:config.zoom,resizeEnable:true,
+   center:config.center||[108.9398,34.3416],doubleClickZoom:false,
+   layers:[new AMap.TileLayer.Satellite(),new AMap.TileLayer.RoadNet()]});
+  const attributionObserver=new MutationObserver(placeAttribution);
+  attributionObserver.observe(document.getElementById('map'),{childList:true,subtree:true});
+  placeAttribution();
+  map.on('complete',function(){placeAttribution();mapReady=true;report('ready',locationText);});
+  map.on('dblclick',function(event){mark(event.lnglat,'手动参考点');locationStatus('已设置大致参考点 · 不用于导航');});
+  document.getElementById('plus').onclick=function(){map.zoomIn();};
+  document.getElementById('minus').onclick=function(){map.zoomOut();};
+  document.getElementById('locate').onclick=config.center?restoreReference:locate;
+  if(config.center){document.getElementById('locate').title='回到初始位置';restoreReference();}
+  else locate();
+ }catch(error){report('error','地图初始化失败，请检查Key类型、域名白名单和网络');}
+};
+document.getElementById('retry').onclick=function(){location.reload();};
+const script=document.createElement('script');
+script.src='https://webapi.amap.com/maps?v=2.0&key='+encodeURIComponent(config.key)+'&callback=onAMapLoaded';
+script.onerror=function(){report('error','无法连接高德地图，请检查网络和Key配置');};
+document.head.appendChild(script);
+setTimeout(function(){if(!map)report('error','高德地图加载超时，请检查网络或Key权限');},25000);
+</script></body></html>

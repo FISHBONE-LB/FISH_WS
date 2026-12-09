@@ -51,8 +51,41 @@ TEST(MotionGeometry, CloseWallsPreserveAStableStraightGaitAndBoundYawBeforeScali
   // The previously accepted command would fall below gait after yaw scaling.
   EXPECT_LT(0.26 * limits.angular / 1.0, 0.22);
   const auto open = go2_navigation::clearance_limits({}, 0.45, 0.27);
-  EXPECT_DOUBLE_EQ(open.linear, 0.65);
+  EXPECT_DOUBLE_EQ(open.linear, 0.80);
   EXPECT_DOUBLE_EQ(open.angular, 1.4);
+  const auto moderate = go2_navigation::clearance_limits({{0.2, 0.47}}, 0.45, 0.27);
+  EXPECT_GT(moderate.linear, .40);
+  const auto turn = go2_navigation::clearance_limits({{0.62, 0.}}, .45, .27, true);
+  EXPECT_GT(turn.angular, .75);
+}
+
+TEST(MotionGeometry, CruisePreferenceOnlyPenalizesUnnecessarilySlowOpenSpaceCandidates)
+{
+  EXPECT_DOUBLE_EQ(go2_navigation::cruise_speed_cost(.26, .26, .65), 0.);
+  EXPECT_DOUBLE_EQ(go2_navigation::cruise_speed_cost(.70, .80, .65), 0.);
+  EXPECT_GT(go2_navigation::cruise_speed_cost(.22, .80, .65),
+    go2_navigation::cruise_speed_cost(.55, .80, .65));
+  EXPECT_GT(go2_navigation::cruise_speed_cost(0., .26, .65),
+    go2_navigation::cruise_speed_cost(.26, .26, .65));
+}
+
+TEST(MotionGeometry, PassedObstacleDoesNotCapForwardDepartureButPivotStillUsesWholeBody)
+{
+  const std::vector<ObstaclePoint> passed{{-.20,.20}};
+  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits(passed,.38,.175).linear,.80);
+  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits(passed,.38,.175,true).angular,.65);
+  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits({{.20,.20}},.38,.175).linear,.26);
+}
+
+TEST(MotionGeometry, WalkingReplansDoNotForceAlignmentButStoppedAndNarrowPassesStillAlign)
+{
+  using go2_navigation::continue_walking_alignment;
+  EXPECT_TRUE(continue_walking_alignment(.55, .65, .05, .70, .95, false));
+  EXPECT_FALSE(continue_walking_alignment(.0, .65, .05, .70, .95, false));
+  EXPECT_FALSE(continue_walking_alignment(.55, .0, .05, .70, .95, false));
+  EXPECT_FALSE(continue_walking_alignment(.55, .65, .40, .70, .95, false));
+  EXPECT_FALSE(continue_walking_alignment(.55, .65, .05, 1.2, .95, false));
+  EXPECT_FALSE(continue_walking_alignment(.55, .65, .05, .70, .95, true));
 }
 
 TEST(MotionGeometry, SeventyCentimetreCorridorFitsAlignedButNotAtTenDegrees)
@@ -132,6 +165,10 @@ TEST(MotionGeometry, ContinuityPrefersAStableSideWithoutForbiddingTheOtherSide)
   const double opposite = go2_navigation::continuity_cost(0.26, 0.0, -0.58, 0.26, 0.0, 0.60);
   EXPECT_LT(same, opposite);
   EXPECT_TRUE(std::isfinite(opposite));
+  const auto pivot = go2_navigation::continuity_cost(0.0, 0.0, 0.60, 0.26, 0.0, 0.60);
+  const auto walking = go2_navigation::continuity_cost(0.26, 0.0, 0.20, 0.26, 0.0, 0.60);
+  EXPECT_LT(walking, pivot);
+  EXPECT_TRUE(std::isfinite(pivot));
 }
 
 TEST(MotionGeometry, AnImpassableDoorOnlyBlocksAPathThatActuallyEntersIt)
@@ -184,6 +221,31 @@ TEST(MotionGeometry, PureTurnCommitmentIsBoundedAndDoesNotExtendOnEveryCycle)
     EXPECT_FALSE(turn.permits(0.,0.,-.56,now,true));
   }
   EXPECT_TRUE(turn.permits(0.,0.,-.56,12.01,true));
+}
+
+TEST(MotionGeometry, MeasuredTurnProgressRenewsCommitmentAndAStalledTurnMustYield)
+{
+  go2_navigation::PureTurnCommitment commitment;
+  go2_navigation::PureTurnProgress progress;
+  commitment.record(0.,0.,.65,10.,2.);
+  progress.record(0.,0.,.65,0.,10.);
+  for (int i=1;i<=70;++i) {
+    const double now=10.+i*.05,yaw=.65*(now-10.);
+    progress.observe(yaw,now);
+    if (progress.progressed()) {commitment.observed_progress(now,2.);}
+    progress.record(0.,0.,.65,yaw,now);
+    EXPECT_FALSE(progress.stalled());
+    EXPECT_FALSE(commitment.permits(0.,0.,-.65,now,true));
+  }
+  progress.reset();progress.record(0.,0.,.65,0.,20.);
+  for (int i=1;i<=27;++i) {
+    progress.observe(i%2?.01:-.01,20.+i*.05);
+    progress.record(0.,0.,.65,0.,20.+i*.05);
+  }
+  EXPECT_TRUE(progress.stalled());
+  EXPECT_FALSE(progress.permits(0.,0.,.65));
+  EXPECT_TRUE(progress.permits(0.,0.,-.65));
+  EXPECT_TRUE(progress.permits(.24,0.,.2));
 }
 
 TEST(MotionGeometry, PureTurnCommitmentReleasesOnGoalChangeOrWalking)

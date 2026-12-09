@@ -1,5 +1,28 @@
 """Parameter overlays for terrain-specific Go2 navigation behavior."""
 
+LIO_GLOBAL_INFLATION_RADIUS = 0.42
+
+
+def lio_dwb_tuning():
+    """Common LIO path tracking parameters, shared with isolated ROS checks."""
+    return {
+        'angular_dist_threshold': 0.55,
+        'angular_disengage_threshold': 0.18,
+        'forward_sampling_distance': 0.60,
+        'position_approach_distance': 0.45,
+        'corridor_alignment': True,
+        'corridor_max_width': 0.70,
+        'GaitSafety.scale': 8.0,
+        'GaitSafety.preferred_cruise_speed': 0.75,
+        'GaitSafety.cruise_weight': 2.0,
+        'walking_heading_limit': 0.95,
+        'debug_trajectory_details': False,
+        'PathAlign.forward_point_distance': 0.45,
+        'PathAlign.scale': 16.0,
+        'PathDist.scale': 24.0,
+        'GoalDist.scale': 12.0,
+    }
+
 
 _AUTO_CLOUD_MIN_HEIGHTS = {
     # Flat floors/roads: retain small objects while dropping the floor itself.
@@ -42,11 +65,10 @@ def resolve_cloud_min_height(terrain_mode, requested="auto"):
 
 
 def outdoor_nav2_rewrites():
-    """Return the conservative, low-latency outdoor Nav2 overlay.
+    """Return localization/progress overrides with the common motion envelope.
 
-    The indoor profile is the unmodified ``nav2_params.yaml`` baseline.  Keeping
-    this as a leaf-parameter overlay means map resolution, height filtering and
-    goal tolerances cannot accidentally drift between profiles.
+    All modes use the same speed limits, acceleration and costmap geometry.
+    Legacy mode selection only adjusts localization and progress tolerance.
     """
 
     return {
@@ -57,33 +79,8 @@ def outdoor_nav2_rewrites():
         "controller_server.ros__parameters.progress_checker.required_movement_angle": "0.12",
         "controller_server.ros__parameters.progress_checker.movement_time_allowance": "20.0",
 
-        # Reduce the deterministic DWB speed/acceleration envelope on loose
-        # terrain so the quadruped keeps a stable gait and limits odometry slip.
-        "controller_server.ros__parameters.FollowPath.max_vel_x": "0.35",
-        "controller_server.ros__parameters.FollowPath.max_speed_xy": "0.35",
-        "controller_server.ros__parameters.FollowPath.max_vel_theta": "0.70",
-        "controller_server.ros__parameters.FollowPath.rotate_to_heading_angular_vel": "0.75",
-        "controller_server.ros__parameters.FollowPath.max_angular_accel": "0.90",
-        "controller_server.ros__parameters.FollowPath.acc_lim_x": "0.55",
-        "controller_server.ros__parameters.FollowPath.decel_lim_x": "-0.70",
-        "controller_server.ros__parameters.FollowPath.acc_lim_theta": "0.90",
-        "controller_server.ros__parameters.FollowPath.decel_lim_theta": "-0.80",
-        "controller_server.ros__parameters.FollowPath.BaseObstacle.scale": "0.25",
-
-        # Keep the full 5 m obstacle radius visible to the local controller.
-        "local_costmap.local_costmap.ros__parameters.width": "10",
-        "local_costmap.local_costmap.ros__parameters.height": "10",
-        "local_costmap.local_costmap.ros__parameters.transform_tolerance": "0.25",
-        "local_costmap.local_costmap.ros__parameters.denoise_layer.minimal_group_size": "1",
-        "local_costmap.local_costmap.ros__parameters.inflation_layer.inflation_radius": "0.85",
-        "local_costmap.local_costmap.ros__parameters.inflation_layer.cost_scaling_factor": "2.5",
-
-        # Preserve thin real obstacles at the full 5 m sensor range and keep
-        # a wider cost gradient around them on rough terrain.
-        "global_costmap.global_costmap.ros__parameters.transform_tolerance": "0.25",
-        "global_costmap.global_costmap.ros__parameters.denoise_layer.minimal_group_size": "1",
-        "global_costmap.global_costmap.ros__parameters.inflation_layer.inflation_radius": "0.90",
-        "global_costmap.global_costmap.ros__parameters.inflation_layer.cost_scaling_factor": "2.0",
+        # Motion, grid extents and inflation share the common baseline across
+        # terrains. Local measured clearance/braking decides the actual speed.
 
         # Existing-map localization benefits from more frequent updates outdoors.
         "amcl.ros__parameters.update_min_a": "0.05",

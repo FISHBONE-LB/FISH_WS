@@ -234,6 +234,13 @@ public:
     tf_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     tf_timer_ = create_wall_timer(
       50ms, std::bind(&ScanContextLoopClosure::publish_tf, this), tf_callback_group_);
+    map_timer_ = create_wall_timer(500ms, [this]() {
+        // Default callback group serializes this with graph updates. A late
+        // subscriber also receives a map while the robot remains stationary.
+        if (global_map_pending_ && map_pub_->get_subscription_count() > 0) {
+          publish_global_map();
+        }
+      });
 
     publish_status("waiting_for_first_keyframe");
     RCLCPP_INFO(
@@ -709,6 +716,10 @@ private:
 
   void publish_global_map()
   {
+    if (map_pub_->get_subscription_count() == 0) {
+      global_map_pending_ = true;
+      return;
+    }
     auto accumulated = std::make_shared<Cloud>();
     const std::size_t begin = keyframes_.size() >
       static_cast<std::size_t>(max_global_map_keyframes_) ?
@@ -731,6 +742,7 @@ private:
     message.header.stamp = now();
     message.header.frame_id = map_frame_;
     map_pub_->publish(message);
+    global_map_pending_ = false;
   }
 
   void publish_status(const std::string & text)
@@ -798,7 +810,8 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr map_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
-  rclcpp::TimerBase::SharedPtr tf_timer_;
+  rclcpp::TimerBase::SharedPtr tf_timer_, map_timer_;
+  bool global_map_pending_{false};
 };
 
 int main(int argc, char ** argv)

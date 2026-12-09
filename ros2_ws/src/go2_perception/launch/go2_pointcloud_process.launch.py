@@ -24,6 +24,7 @@ def generate_launch_description():
         DeclareLaunchArgument('scan_frame', default_value=''),
         DeclareLaunchArgument('level_scan', default_value='false'),
         DeclareLaunchArgument('use_best_effort', default_value='true'),
+        DeclareLaunchArgument('self_filter_front_x',default_value='0.19'),
         # HAP 单帧点数足够用于 2-D 扫描。旋转时叠加传感器坐标系中的历史帧
         # 会产生拖影，因此默认只使用最新帧。
         DeclareLaunchArgument('accumulation_frames', default_value='1'),
@@ -98,7 +99,9 @@ def generate_launch_description():
                 'min_height': LaunchConfiguration('scan_min_height'),
                 'max_height': LaunchConfiguration('scan_max_height'),
                 'ground_filter_enabled': LaunchConfiguration('ground_filter_enabled'),
+                'height_in_intensities': True,
                 'require_ground_for_scan': LaunchConfiguration('require_ground_for_scan'),
+                'self_filter_front_x': LaunchConfiguration('self_filter_front_x'),
                 'ground_pose_topic': LaunchConfiguration('ground_pose_topic'),
                 'observed_free_space_only': LaunchConfiguration('observed_free_space_only'),
                 'ground_clearance': 0.10,

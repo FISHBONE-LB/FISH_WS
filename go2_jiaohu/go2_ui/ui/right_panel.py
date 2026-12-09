@@ -5,12 +5,13 @@ import logging
 import numpy as np
 import cv2
 
-from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QSizePolicy, QPushButton
+from PyQt5.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QTextEdit, QSizePolicy, QPushButton, QComboBox, QCheckBox
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QPixmap, QImage
+from PyQt5.QtGui import QPixmap, QImage, QPainter, QColor, QFont
 
 from go2_ui.ui.widgets.neon_frame import NeonFrame
 from go2_ui.ui.widgets.aspect_ratio import AspectRatioContainer
+from go2_ui.depth_rendering import DepthRenderer, depth_metrics, INVALID_RGB
 
 try:
     import pyrealsense2 as rs
@@ -18,6 +19,28 @@ try:
 except ImportError:
     HAS_REALSENSE = False
     rs = None
+
+
+class DepthLegend(QWidget):
+    def __init__(self, renderer, parent=None):
+        super().__init__(parent)
+        self.renderer = renderer
+        self.setFixedHeight(24)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setToolTip("蓝色较近，红色较远；色标最大值以上会显示为红色。暗色区域无有效测距。")
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        width = max(1, self.width()-90)
+        scale = self.renderer.lut[np.linspace(1, self.renderer.range_mm-1, 256, dtype=np.uint16)]
+        strip = QImage(scale.tobytes(), 256, 1, 256*3, QImage.Format_RGB888)
+        painter.drawImage(0, 0, strip.scaled(width, 6))
+        painter.setFont(QFont("Noto Sans CJK SC", 8))
+        painter.setPen(QColor("#a2b9ca"))
+        painter.drawText(0, 20, "0 m")
+        painter.drawText(max(0, width-28), 20, f"{self.renderer.range_mm//1000} m+")
+        painter.fillRect(width+10, 0, 10, 10, QColor(*INVALID_RGB))
+        painter.drawText(width+24, 11, "无测距")
 
 
 class DepthWidget(QWidget):
@@ -54,13 +77,8 @@ class DepthWidget(QWidget):
         self._last_color_number = None
         self._consecutive_timeouts = 0
 
-        # Precompute the complete z16 -> RGB mapping once. The SDK callback
-        # only copies frames and indexes this table, avoiding per-frame OpenCV
-        # worker pools and several full-image temporary arrays.
-        values = np.arange(65536, dtype=np.uint16)
-        levels = np.rint(np.minimum(values, 4000) * (255.0 / 4000.0)).astype(np.uint8)
-        self._depth_rgb_lut = cv2.applyColorMap(levels[:, None], cv2.COLORMAP_JET)[:, 0, ::-1].copy()
-        self._depth_rgb_lut[(values == 0) | (values >= 10000)] = (24, 12, 6)
+        self._depth_renderer = DepthRenderer()
+        self._depth_quality = ""
 
         self._depth_label_size = None
         self._depth_scaled = None
@@ -70,8 +88,24 @@ class DepthWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("显示范围"))
+        self.depth_range = QComboBox()
+        for distance in (4, 6, 10):
+            self.depth_range.addItem(f"0–{distance} 米", distance*1000)
+        self.depth_range.setCurrentIndex(1)
+        self.depth_range.setToolTip("仅调整伪彩色标范围，不改变原始测距和导航数据。")
+        controls.addWidget(self.depth_range)
+        controls.addStretch()
+        self.depth_denoise = QCheckBox("显示降噪")
+        self.depth_denoise.setChecked(True)
+        self.depth_denoise.setToolTip("仅平滑有效深度区域的小幅噪声，不填补无测距区域，不修改原始数据。")
+        controls.addWidget(self.depth_denoise)
+        layout.addLayout(controls)
+
         self.depth_label = QLabel("深度视频流\n\n(Depth Camera Stream)")
         self.depth_label.setAlignment(Qt.AlignCenter)
+        self.depth_label.setWordWrap(True)
         self.depth_label.setMinimumHeight(140)
         self.depth_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.depth_label.setStyleSheet(
@@ -79,12 +113,16 @@ class DepthWidget(QWidget):
         )
         self.depth_viewport = AspectRatioContainer(self.depth_label)
         layout.addWidget(self.depth_viewport, 1)
+        self.depth_legend = DepthLegend(self._depth_renderer)
+        layout.addWidget(self.depth_legend)
         self.depth_info = QLabel("正在连接 RealSense 深度相机…")
         self.depth_info.setAlignment(Qt.AlignCenter)
         self.depth_info.setFixedHeight(40)
         self.depth_info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.depth_info.setStyleSheet("color: #B7D3E5; font-size: 13px;")
         layout.addWidget(self.depth_info)
+        self.depth_range.currentIndexChanged.connect(self._configure_depth_preview)
+        self.depth_denoise.toggled.connect(self._configure_depth_preview)
 
         self._display_timer = QTimer(self)
         self._display_timer.setTimerType(Qt.PreciseTimer)
@@ -166,7 +204,7 @@ class DepthWidget(QWidget):
                         np.rint(depth_data.astype(np.float32) * (self._depth_scale_m * 1000)),
                         0, 65535,
                     ).astype(np.uint16)
-                rgb = self._depth_rgb_lut[depth_data]
+                rgb = self._depth_renderer.render(depth_data)
                 h, w, _ = rgb.shape
                 depth_bytes = rgb.tobytes()
                 self._last_depth_number = depth_frame.get_frame_number()
@@ -233,6 +271,7 @@ class DepthWidget(QWidget):
             self.depth_label.setText("[!] RealSense 深度流已中断")
             self.depth_info.setText("暂无实时深度，请检查 USB 连接")
             self._depth_scaled = None
+            self._depth_quality = ""
             return
 
         if depth_bytes is not None and w > 0 and h > 0:
@@ -248,16 +287,29 @@ class DepthWidget(QWidget):
                 self._depth_scaled = pixmap.scaled(
                     cur_label_size, Qt.KeepAspectRatio, Qt.FastTransformation)
                 self.depth_label.setPixmap(self._depth_scaled)
-                cy, cx = depth.shape[0] // 2, depth.shape[1] // 2
-                patch = depth[cy - 4:cy + 5, cx - 4:cx + 5]
-                valid = patch[(patch > 0) & (patch < 10000)]
-                distance = f"{np.median(valid) / 1000:.2f} m" if valid.size else "暂无有效深度"
+                fraction, center = depth_metrics(depth)
+                distance = f"{center:.2f} m" if center is not None else "无有效测距"
+                self._depth_quality = f"有效 {fraction:.0%}"
+                detail = "有效深度偏少 · 暗色区域无测距" if fraction < .35 else "暗色区域无测距 · 蓝近红远"
                 self.depth_info.setText(
-                    f"中心距离：{distance} · {w}×{h}\n"
-                    "蓝近红远：0–4 m · 暗色：无深度"
+                    f"中心：{distance} · {self._depth_quality} · {w}×{h}\n{detail}"
                 )
         elif self._startup_error:
             self.depth_label.setText(f"[!] RealSense 启动失败\n\n{self._startup_error}")
+
+    def _configure_depth_preview(self, *_args):
+        self._depth_renderer.set_range(self.depth_range.currentData())
+        self._depth_renderer.denoise = self.depth_denoise.isChecked()
+        self.depth_legend.update()
+        with self._buf_lock:
+            depth = self._buf_depth_raw
+        if depth is not None:
+            pixels = self._depth_renderer.render(depth).tobytes()
+            with self._buf_lock:
+                if self._buf_depth_raw is depth:
+                    self._buf_depth_bytes = pixels
+        self._depth_scaled = None
+        self._display_latest_frame()
 
     def get_latest_color_frame(self) -> np.ndarray | None:
         _, bgr = self.get_latest_color_sample()
@@ -298,6 +350,7 @@ class DepthWidget(QWidget):
             self._depth_frame_time = self._color_frame_time = 0.
             self._last_depth_number = self._last_color_number = None
         self._depth_scaled = None
+        self._depth_quality = ""
         self.depth_label.clear()
 
     def pause_capture(self):
@@ -326,9 +379,10 @@ class DepthWidget(QWidget):
             return
         depth = sample.depth_mm
         h,w = depth.shape
+        pixels = self._depth_renderer.render(depth).tobytes()
         with self._buf_lock:
             self._buf_depth_raw = depth
-            self._buf_depth_bytes = self._depth_rgb_lut[depth].tobytes()
+            self._buf_depth_bytes = pixels
             self._buf_depth_w,self._buf_depth_h = w,h
             self._depth_frame_time = sample.captured_monotonic
             self._frame_count += 1

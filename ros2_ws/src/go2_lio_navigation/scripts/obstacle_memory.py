@@ -33,15 +33,15 @@ from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformListener
 
 from background_budget import BackgroundBudget
-from go2_navigation.runtime_guard import acquire_process_lock
+from go2_navigation.runtime_guard import acquire_process_lock, spin_with_signals
 from obstacle_memory_model import (ObstacleMemory,RayEvidence,navigation_grid,clearing_delta,
                                    reference_clear_volumes,memory_checkpoint,restore_checkpoint,
-                                   UNITREE_NEAR_CLEAR_RADIUS)
+                                   FAST_CLEAR_RADIUS, MOVING_CLEAR_RADIUS)
 from dynamic_obstacles import DynamicObstacles
 
 
-MAP_POLL_INTERVAL = .025
-LOADED_MAP_RATE = 8.
+MAP_POLL_INTERVAL = .020
+LOADED_MAP_RATE = 10.
 
 
 def initialize_clearing_worker():
@@ -183,7 +183,7 @@ class RememberedObstacles(Node):
             self.checkpoint_restored=True
         self.memory_publish_rate=float(self.declare_parameter('memory_publish_rate',20.).value)
         self.navigation_publish_rate=float(self.declare_parameter('navigation_publish_rate',15.).value)
-        self.clearing_rate=float(self.declare_parameter('clearing_rate',12.).value)
+        self.clearing_rate=float(self.declare_parameter('clearing_rate',15.).value)
         # A worker result is a timestamped geometric observation, not current
         # motion permission. Allow bounded computation/dispatch latency; the
         # merge still rejects every cell hit again after its snapshot.
@@ -199,6 +199,7 @@ class RememberedObstacles(Node):
         self.points_cache=None
         self.points_cache_key=None
         self.published_maps={}
+        self.published_map_content={}
         self.clearing_ground=None
         self.deferred_reference_clears=deque(maxlen=128)
         self.tf = Buffer()
@@ -453,6 +454,7 @@ class RememberedObstacles(Node):
             # Use the actual 6-DoF sensor translation for the range envelope.
             origin=transform.transform.translation
             dispatch_time = time.monotonic()
+            next_dispatch = max(self.next_clearing, dispatch_time - .02) + 1. / self.clearing_rate
             sensor_xy = (origin.x, origin.y)
             near_only = self.near_pass_due or dispatch_time < self.next_far_clearing
             snapshot=self.memory.clearing_snapshot(sensor_xy,stamp,
@@ -467,7 +469,7 @@ class RememberedObstacles(Node):
             if not snapshot:
                 self.near_pass_due = False
                 self.last_clearing_stamp=stamp
-                self.next_clearing=dispatch_time+1./self.clearing_rate
+                self.next_clearing=next_dispatch
                 if not near_only:
                     self.next_far_clearing=time.monotonic()+(.5 if self.cpu_budget.overloaded else .25)
                 return
@@ -485,7 +487,7 @@ class RememberedObstacles(Node):
                                  count=7*len(snapshot)).reshape(-1,7)
             near_cloud=None
             if (cloud.header.frame_id=='unitree_lidar_aligned' and self.unitree_rays and
-                    np.any(np.sum((geometry[:,:2]-pose[:2])**2,axis=1)<=UNITREE_NEAR_CLEAR_RADIUS**2)):
+                    np.any(np.sum((geometry[:,:2]-pose[:2])**2,axis=1)<=MOVING_CLEAR_RADIUS**2)):
                 near_cloud=self.unitree_rays.get((scan.header.stamp.sec,scan.header.stamp.nanosec))
             self.unitree_ray_frame_paired=near_cloud is not None
             try:
@@ -503,7 +505,7 @@ class RememberedObstacles(Node):
                     self.motion.flags(self.clearing_keys),transient,near_cloud)
             except BrokenProcessPool as exc:
                 self.fail_clearing_worker(exc)
-            self.next_clearing=dispatch_time+1./self.clearing_rate
+            self.next_clearing=next_dispatch
             # A broad job may take longer than the far deadline. Always give
             # close obstacles one dedicated pass before another broad job.
             self.near_pass_due = not near_only
@@ -726,6 +728,11 @@ class RememberedObstacles(Node):
                     'clear_confirmations':int(cell[4]),
                     'clear_evidence_age':(round(float(now-cell[3]),3)
                                           if math.isfinite(cell[3]) else None)})
+        close_evidence=[entry for entry in near_body if
+                        sum(v*v for v in entry['body_xy'])<=.45**2]
+        if close_evidence:
+            self.get_logger().info('Near-body remembered evidence: '+json.dumps(
+                close_evidence[:5]),throttle_duration_sec=2.)
         self.status_pub.publish(String(data=json.dumps({
             'localized':self.localized,'cells':len(self.memory.cells),'scan_age':age,
             'background_cpu_limited':self.cpu_budget.overloaded,
@@ -797,6 +804,7 @@ class RememberedObstacles(Node):
                 out.data = array('b'); out.data.frombytes(grid.tobytes())
                 self.map_publishers[key].publish(out)
                 self.published_maps[key] = revision
+                self.published_map_content.pop(key, None)
             return
         world=self.geometry_snapshot()[:, :2]
         for key,source in list(self.maps.items()):
@@ -828,9 +836,21 @@ class RememberedObstacles(Node):
                 iy=np.floor((-os*dx+oc*dy)/resolution).astype(np.int64)
                 inside=(ix>=0)&(ix<out.info.width)&(iy>=0)&(iy<out.info.height)
                 grid[iy[inside],ix[inside]]=100
-                out.data=array('b');out.data.frombytes(grid.tobytes())
+                payload = grid.tobytes()
+                origin = out.info.origin
+                geometry = (out.header.frame_id, origin, resolution, grid.shape)
+                previous = self.published_map_content.get(key)
+                now = time.monotonic()
+                # Hit timestamps change on stationary scans. Avoid making
+                # Nav2 rebuild inflation when the actual grid did not change.
+                if (not force and previous is not None and previous[:2] == (geometry, payload)
+                        and now - previous[2] < .5):
+                    self.published_maps[key] = revision
+                    continue
+                out.data=array('b');out.data.frombytes(payload)
                 self.map_publishers[key].publish(out)
                 self.published_maps[key]=revision
+                self.published_map_content[key] = (geometry, payload, now)
             except Exception as exc:
                 self.get_logger().warning('Memory map transform unavailable: '+str(exc),throttle_duration_sec=3.)
 
@@ -840,9 +860,7 @@ def main():
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = RememberedObstacles()
     try:
-        rclpy.spin(node)
-    except (KeyboardInterrupt,ExternalShutdownException):
-        pass
+        spin_with_signals(node)
     finally:
         node.worker.shutdown(wait=True,cancel_futures=True)
         node.destroy_node()

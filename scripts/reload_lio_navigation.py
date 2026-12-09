@@ -95,6 +95,7 @@ def main():
     from unitree_go.msg import SportModeState
     from go2_navigation.runtime_guard import conflicting_navigation_processes
     from go2_navigation.safety_geometry import configured_protection, collision_monitor_parameters
+    from go2_navigation.terrain_profiles import LIO_GLOBAL_INFLATION_RADIUS
 
     def identity(pid, signature):
         cmd = Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode()
@@ -308,11 +309,12 @@ def main():
         gate = start(gate_args, 'gate')
         report['gate_pid'] = gate.pid
         sensor_x = parameters('scan_safety_gate', ['raw_sensor_x'])[0].double_value
+        lidar_source = parameters('scan_safety_gate', ['lidar_source'])[0].string_value
         started = time.monotonic()
         nav = start(['/usr/bin/python3', '/opt/ros/humble/bin/ros2', 'launch', 'go2_navigation',
                      'go2_nav2.launch.py', 'mapping_mode:=true', 'lio_mode:=true',
                      'terrain_mode:=indoor', 'controller_mode:=dwb', 'use_composition:=true',
-                     f'sensor_x:={sensor_x}', 'log_level:=warn'], 'nav2')
+                     f'sensor_x:={sensor_x}', f'lidar_source:={lidar_source}', 'log_level:=warn'], 'nav2')
         report['nav2_launch_pid'] = nav.pid
         write()
         deadline = time.monotonic()+45
@@ -350,14 +352,16 @@ def main():
             expected = nav_config[name.split('/')[0]][name.split('/')[1]]['ros__parameters']
             expected_footprint = yaml.safe_load(expected['footprint'])
             expected_padding = expected['footprint_padding']
+            expected_inflation = expected['inflation_layer']['inflation_radius']
             if name.startswith('global_costmap/'):
                 # The LIO launch uses the physical inscribed radius for Smac2D.
                 front, rear, half_width = geometry
                 expected_footprint = [[front, half_width], [front, -half_width],
                                       [-rear, -half_width], [-rear, half_width]]
                 expected_padding = 0.0
+                expected_inflation = max(expected_inflation, LIO_GLOBAL_INFLATION_RADIUS)
             if (actual[0].double_value != expected_padding or
-                    actual[1].double_value != expected['inflation_layer']['inflation_radius'] or
+                    actual[1].double_value != expected_inflation or
                     yaml.safe_load(actual[2].string_value) != expected_footprint):
                 raise RuntimeError('Costmap protection parameters did not apply: '+name)
             report['costmap_geometry'][name] = [v.double_value for v in actual[:2]]

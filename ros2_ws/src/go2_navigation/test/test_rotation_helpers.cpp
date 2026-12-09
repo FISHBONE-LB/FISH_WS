@@ -134,6 +134,23 @@ TEST(RotationVelocity, AcceleratesSymmetricallyAndBrakes)
   EXPECT_DOUBLE_EQ(rotation_velocity(0.2, 0.25, braking, 0.8, 0.55, 1.8, 1.2, 0.125), 0.0);
 }
 
+TEST(PathAlignment, HandsOffBeforeASubGaitTailWithoutWideningNarrowPassTolerance)
+{
+  using go2_navigation::path_turn_handover_tolerance;
+  const double threshold = path_turn_handover_tolerance(.18, .5, 2., .05, false);
+  EXPECT_GT(threshold, .18);
+  EXPECT_LT(threshold, .30);
+  EXPECT_DOUBLE_EQ(path_turn_handover_tolerance(.025, .5, 2., .05, true), .025);
+  // With a pure yaw deadband of .30, the old profile can stall outside .18.
+  double error = 1.8, current = 0.;
+  for (int i = 0; i < 100 && error > threshold; ++i) {
+    current = rotation_velocity(error, .18, current, 1.4, .5, 2.2, 2., .05);
+    if (current >= .30) {error -= current*.05;}
+  }
+  EXPECT_LE(error, threshold);
+  EXPECT_GT(error, .18);
+}
+
 TEST(RotationCollision, SweepsBothDirectionsAndStopsAtRemainingAngle)
 {
   const auto left = go2_navigation::rotation_sweep(3.0, 0.8, 1.2);
@@ -222,6 +239,15 @@ TEST(GoalApproach, SmallRequiredCorrectionCannotStopOutsideTheArrivalDisk)
   const double alignment = go2_navigation::position_alignment_tolerance(error, .28);
   EXPECT_GT(rotation_velocity(error, alignment, 0., .65, .55, 2.2, 2., 1. / 15.), 0.);
   EXPECT_DOUBLE_EQ(go2_navigation::position_alignment_tolerance(-error, .28), alignment);
+}
+
+TEST(GoalApproach, ArrivalArcMustEnterTheDiskInTheForwardDirection)
+{
+  using go2_navigation::approach_entry_time;
+  EXPECT_NEAR(approach_entry_time(0.0, .32, .22, 0.0, .10), (.32 - .09) / .22, .026);
+  EXPECT_TRUE(std::isfinite(approach_entry_time(.15, .25, .22, 0.0, .10)));
+  EXPECT_FALSE(std::isfinite(approach_entry_time(M_PI, .11, .22, 0.0, .10)));
+  EXPECT_FALSE(std::isfinite(approach_entry_time(1.45, .15, .22, .55, .10)));
 }
 
 TEST(PathTransform, LatestTfAvoidsFutureQueryButRejectsStaleData)

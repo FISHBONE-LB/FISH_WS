@@ -16,6 +16,7 @@ find_package(pluginlib REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(behaviortree_cpp_v3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(nav_msgs REQUIRED)
 find_package(nav2_smac_planner REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -51,7 +52,7 @@ install(TARGETS go2_exact_goal_smac LIBRARY DESTINATION lib)
 
 add_library(go2_latest_goal_bt_node SHARED src/latest_goal_bt_node.cpp)
 ament_target_dependencies(go2_latest_goal_bt_node
-  behaviortree_cpp_v3 geometry_msgs tf2_ros tf2_geometry_msgs rclcpp)
+  behaviortree_cpp_v3 geometry_msgs nav_msgs tf2_ros tf2_geometry_msgs rclcpp)
 target_compile_definitions(go2_latest_goal_bt_node PRIVATE BT_PLUGIN_EXPORT)
 install(TARGETS go2_latest_goal_bt_node LIBRARY DESTINATION lib)
 
@@ -88,7 +89,7 @@ if(BUILD_TESTING)
   add_dependencies(test_stable_goal_checker go2_stable_rotation_shim)
   ament_add_gtest(test_latest_goal_bt test/test_latest_goal_bt.cpp)
   ament_target_dependencies(test_latest_goal_bt
-    behaviortree_cpp_v3 rclcpp tf2_ros tf2_geometry_msgs)
+    behaviortree_cpp_v3 nav_msgs rclcpp tf2_ros tf2_geometry_msgs)
   target_compile_definitions(test_latest_goal_bt PRIVATE
     LATEST_GOAL_PLUGIN="$<TARGET_FILE:go2_latest_goal_bt_node>"
     OBSTACLE_WAIT_BT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/config")

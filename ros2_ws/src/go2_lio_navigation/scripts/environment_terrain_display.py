@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Coarsen historical terrain display; mapping/navigation inputs stay intact."""
+"""Publish standalone terrain and driving views for RViz."""
 import math
 import os
 from array import array
@@ -7,11 +7,14 @@ from pathlib import Path
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import PoseStamped
+from go2_navigation.driving_cloud import historical_layers, live_scan_stamp, RollingLiveVoxels
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Bool
+from tf2_ros import Buffer, TransformException, TransformListener
 
 
 def coarsen_surface(points, costs, resolution):
@@ -29,7 +32,7 @@ def coarsen_surface(points, costs, resolution):
 class EnvironmentTerrainDisplay(Node):
     def __init__(self):
         super().__init__('environment_terrain_display')
-        self.declare_parameter('display_resolution', .175)
+        self.declare_parameter('display_resolution', .10)
         self.declare_parameter('enabled', True)
         self.declare_parameter('parent_launch_pid', 0)
         self.add_on_set_parameters_callback(self.validate)
@@ -40,6 +43,72 @@ class EnvironmentTerrainDisplay(Node):
         self.create_subscription(PointCloud2, '/mapping/terrain_surface', self.on_cloud, qos)
         self.create_subscription(Bool, '/lio/localization_valid', self.on_localization_valid, qos)
         self.last_size = None
+        self.history_qos = qos
+        self.structure = self.create_publisher(
+            PointCloud2, '/visualization/standalone_structure_voxels', qos)
+        self.structure_lods=[self.create_publisher(PointCloud2,
+            '/visualization/standalone_structure_voxels'+suffix,qos) for suffix in ('_medium','_far')]
+        self.live = self.create_publisher(PointCloud2, '/visualization/standalone_live_voxels', 1)
+        self.driving_subscriptions = []
+        self.driving_scan = self.driving_ground = self.previous_structure = None
+        self.driving_tf = self.driving_listener = None
+        self.live_voxels = RollingLiveVoxels()
+        self.create_timer(1./15., self.update_driving_view)
+
+    def update_driving_view(self):
+        if not (self.structure.get_subscription_count() or self.live.get_subscription_count() or
+                any(p.get_subscription_count() for p in self.structure_lods)):
+            for subscription in self.driving_subscriptions:
+                self.destroy_subscription(subscription)
+            self.driving_subscriptions.clear()
+            self.driving_scan = self.driving_ground = None
+            self.live_voxels.reset()
+            if self.driving_listener is not None:
+                self.driving_listener.unregister()
+                self.driving_tf = self.driving_listener = None
+            return
+        if not self.driving_subscriptions:
+            self.driving_tf = Buffer()
+            self.driving_listener = TransformListener(self.driving_tf, self)
+            self.driving_subscriptions = [
+                self.create_subscription(PointCloud2, '/mapping/historical_structure',
+                                         self.on_driving_structure, self.history_qos),
+                self.create_subscription(PointCloud2, '/obstacles/deskewed',
+                    lambda msg: setattr(self, 'driving_scan', msg), qos_profile_sensor_data),
+                self.create_subscription(PoseStamped, '/perception/deskewed_ground_plane',
+                    lambda msg: setattr(self, 'driving_ground', msg), qos_profile_sensor_data),
+            ]
+        empty = self.live_voxels.expire(self.get_clock().now(),force=not self.localized)
+        if empty is not None:self.live.publish(empty)
+        message, ground = self.driving_scan, self.driving_ground
+        if not self.localized or message is None:
+            return
+        stamp, discard = live_scan_stamp(message, ground, self.get_clock().now())
+        if discard:
+            self.driving_scan = None
+        if stamp is None:
+            return
+        try:
+            transform = self.driving_tf.lookup_transform('odom_lio', message.header.frame_id, stamp)
+        except TransformException:
+            return
+        self.driving_scan = None
+        try:
+            self.live.publish(self.live_voxels.update(message, ground, transform.transform))
+        except (AssertionError, BufferError, KeyError, TypeError, ValueError) as error:
+            self.get_logger().warning('Live driving display update skipped: '+str(error), throttle_duration_sec=5.)
+
+    def on_driving_structure(self, message):
+        try:
+            layers = historical_layers(message)
+            previous = self.previous_structure
+            if previous is None or any(a.data!=b.data or a.header.frame_id!=b.header.frame_id
+                                       for a,b in zip(previous,layers)):
+                for publisher,display in zip([self.structure]+self.structure_lods,layers):
+                    publisher.publish(display)
+                self.previous_structure = layers
+        except (AssertionError, BufferError, KeyError, TypeError, ValueError) as error:
+            self.get_logger().warning('3D structure update skipped: '+str(error), throttle_duration_sec=5.)
 
     def on_localization_valid(self, message):
         self.localized = message.data

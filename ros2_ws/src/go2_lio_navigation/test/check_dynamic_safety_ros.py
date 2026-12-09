@@ -39,6 +39,7 @@ def main():
     scan_pub = n.create_publisher(LaserScan, '/scan_safety', qos_profile_sensor_data)
     footprint_pub = n.create_publisher(PolygonStamped, '/local_costmap/published_footprint', 1)
     command_pub = n.create_publisher(Twist, '/cmd_vel_safe', 1)
+    planned_pub = n.create_publisher(Twist, '/cmd_vel_nav', 1)
     sport_pub = n.create_publisher(SportModeState, '/lf/sportmodestate', 1)
     odom_pub = n.create_publisher(Odometry, '/odom', 1)
     def on_output(message):
@@ -53,6 +54,7 @@ def main():
     state = dict(raw='clear', obstacle=None, scan_enabled=True, moving_feedback=True,
                  vx=.6, vy=0., wz=0., corridor=False)
     state['unitree'] = 'clear'
+    state.update(planned=None, side_point=False,height_evidence=None,height_sweep=None,sweep_index=0)
 
     def unitree_clouds(stamp):
         if state['unitree'] == 'missing': return
@@ -101,12 +103,29 @@ def main():
             if state['corridor']:
                 for i in (30,170):scan.ranges[i] = math.hypot(.3,.25)
             if state['obstacle'] is not None:scan.ranges[100] = state['obstacle']
+            if state['height_evidence'] is not None:
+                scan.intensities=[math.nan]*201
+                scan.intensities[100]=state['height_evidence']
+            if state['height_sweep'] is not None:
+                index=state['sweep_index'];state['sweep_index']+=1
+                if state['height_sweep']=='static_layers':
+                    index%=6
+                    scan.ranges[100]=1.8-.10*index
+                    scan.intensities[100]=.2+.15*index
+                else:
+                    scan.ranges[100]=max(.60,1.8-.15*index)
+            if state['side_point']:
+                index=round((math.atan2(.3,.55)+1.)/.01)
+                scan.ranges[index]=math.hypot(.55,.3)
             scan_pub.publish(scan)
         footprint = PolygonStamped();footprint.header.frame_id = 'base_link';footprint.header.stamp = stamp
         footprint.polygon.points = [Point32(x=0., y=0.) for _ in range(4)]
         footprint_pub.publish(footprint)
         command = Twist();command.linear.x = state['vx'];command.linear.y = state['vy']
         command.angular.z = state['wz'];command_pub.publish(command)
+        if state['planned'] is not None:
+            intended=Twist();intended.linear.x,intended.angular.z=state['planned']
+            planned_pub.publish(intended)
         sport = SportModeState();sport.velocity[0] = .3 if state['moving_feedback'] else 0.
         sport_pub.publish(sport)
 
@@ -184,6 +203,46 @@ def main():
                              braking_horizon(0.,0.,angular,diagnostics[-1]['scan_age']))
         results['narrow_corridor_turn_braking_arc_safe'] = True
         state.update(corridor=False,vx=.6,wz=0.)
+        ready()
+        # A smoother transition can retain yaw while translation is still
+        # accelerating. Caution scales that low-speed arc below the gait
+        # floor, even though the fresh full straight gait is feasible.
+        state.update(side_point=True,vx=.10,wz=1.4,planned=(.4,0.))
+        until(lambda: diagnostics[-1].get('startup_allowed') and
+              diagnostics[-1]['output'][0]>0.,2.)
+        results['verified_transient_startup_moves'] = True
+        # Holding that low input is never authorized as permanent crawling.
+        until(lambda: diagnostics[-1]['stop_reason']=='execution_below_gait',2.)
+        until(lambda: samples[-1][1]==0.,.2)
+        results['startup_window_expires'] = True
+        state.update(vx=.4,wz=0.,side_point=False,planned=None)
+        until(lambda: samples[-1][1]>.30)
+        spin(.3)
+        # Missing or contradictory upstream intent cannot bypass the floor.
+        state.update(side_point=True,vx=.10,wz=1.4)
+        until(lambda: diagnostics[-1]['stop_reason']=='execution_below_gait')
+        until(lambda: samples[-1][1]==0.,.2)
+        state['planned']=(-.4,0.)
+        spin(.35)
+        assert samples[-1][1]==0. and not diagnostics[-1]['startup_allowed'],diagnostics[-1]
+        results['stale_or_opposite_intent_stays_stopped'] = True
+        state.update(side_point=False,obstacle=.55,planned=(.4,0.))
+        spin(.35)
+        assert samples[-1][1]==0. and not diagnostics[-1]['startup_allowed'],diagnostics[-1]
+        results['unsafe_full_intent_stays_stopped'] = True
+        state.update(side_point=False,obstacle=None,vx=.6,wz=0.,planned=None)
+        ready()
+        state.update(vx=.3,height_evidence=.4,height_sweep='static_layers',sweep_index=0)
+        began=time.monotonic();spin(.9)
+        cruise=[v for t,v in samples if t>began+.35]
+        assert cruise and min(cruise)>=.22,(cruise,diagnostics[-1])
+        assert diagnostics[-1]['external_closing_speed']==0.,diagnostics[-1]
+        results['different_height_layers_do_not_interrupt_cruise']=True
+        state.update(height_sweep='incoming',sweep_index=0)
+        until(lambda:diagnostics[-1]['external_closing_speed']>1. and
+              diagnostics[-1]['output'][0]==0.,1.)
+        results['same_height_incoming_surface_still_stops']=True
+        state.update(height_sweep=None,height_evidence=None,vx=.6)
         ready()
         state['unitree'] = 'near'
         stopped('unitree_raw_near_return_filtered_by_factory')

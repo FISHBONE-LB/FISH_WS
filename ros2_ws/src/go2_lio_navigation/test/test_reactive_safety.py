@@ -1,6 +1,7 @@
 """Exercise moving hazards and smooth recovery without any robot endpoint."""
 
 import importlib.util
+import math
 from pathlib import Path
 import sys
 import unittest
@@ -15,6 +16,75 @@ spec.loader.exec_module(module)
 
 
 class ReactiveSafetyTests(unittest.TestCase):
+    def test_different_height_static_returns_do_not_become_an_incoming_face(self):
+        guard=module.ClosingApproach()
+        for i,height in enumerate((.8,.45,.15)):
+            points=[(1.8-.13*i,y) for y in (-.08,-.04,0.,.04,.08)]
+            guard.observe(points,10.+i/15,point_heights=[height]*len(points))
+        self.assertEqual(guard.closing,0.)
+        self.assertEqual(guard.scale(.18,10.15),1.)
+
+    def test_same_height_incoming_face_and_thin_return_still_brake(self):
+        guard=module.ClosingApproach()
+        for i in range(3):
+            points=[(1.8-.13*i,y) for y in (-.08,-.04,0.,.04,.08)]
+            guard.observe(points,10.+i/15,point_heights=[.45]*len(points))
+        self.assertGreater(guard.closing,1.)
+        self.assertLess(guard.scale(.45,10.15),.35)
+        guard=module.ClosingApproach()
+        guard.observe([(.9,0.)],10.,point_heights=[.4])
+        guard.observe([(.66,0.)],10.1,point_heights=[.4])
+        self.assertEqual(guard.braking_scale(.18,0.,0.,10.12,.51,.33),0.)
+
+    def test_generated_scan_bins_cannot_supply_measured_approach(self):
+        guard=module.ClosingApproach()
+        for i in range(3):
+            guard.observe([(1.8-.13*i,0.)],10.+i/15,point_heights=[float('nan')])
+        self.assertEqual(guard.closing,0.)
+        self.assertLess(braking_speed_scale([(.55,0.)],.6,0.,0.,.38,.175,.1),1.)
+
+    def test_verified_startup_is_bounded_and_does_not_authorize_steady_crawl(self):
+        window=module.GaitStartupWindow()
+        self.assertTrue(window.eligible(.05,.32,True,10.))
+        self.assertTrue(window.eligible(.18,.32,True,10.6))
+        self.assertFalse(window.eligible(.18,.32,True,10.7))
+        self.assertFalse(window.eligible(.18,.32,True,11.))
+        self.assertFalse(window.eligible(.22,.32,True,11.1))
+        self.assertTrue(window.eligible(.05,.32,True,12.))
+        self.assertFalse(window.eligible(.05,.32,False,12.1))
+        self.assertFalse(window.eligible(.05,.18,True,12.2))
+        self.assertFalse(window.eligible(float('nan'),.32,True,12.3))
+
+    def test_pose_compensation_removes_static_wall_approach_with_lagged_velocity(self):
+        guard=module.ClosingApproach()
+        wall=[(1.8,y) for y in (-.12,-.08,-.04,0.,.04,.08,.12)]
+        for i in range(6):
+            px,py,yaw=.025*i+.002*i*i,.004*i,.012*i
+            c,s=math.cos(yaw),math.sin(yaw)
+            points=[(c*(x-px)+s*(y-py),-s*(x-px)+c*(y-py)) for x,y in wall]
+            guard.observe(points,10.+i/15,(0.,0.,0.),(px,py,yaw))
+            self.assertAlmostEqual(guard.closing,0.)
+            self.assertEqual(guard.scale(.18,10.+i/15),1.)
+
+    def test_pose_compensation_preserves_oncoming_wall_detection(self):
+        guard=module.ClosingApproach()
+        for i in range(3):
+            px=.03*i
+            points=[(1.8-.13*i,y) for y in (-.08,-.04,0.,.04,.08)]
+            guard.observe(points,10.+i/15,(0.,0.,0.),(px,0.,0.))
+        self.assertGreater(guard.closing,1.)
+        self.assertLess(guard.scale(.45,10.15),.35)
+
+    def test_stale_command_does_not_hide_a_blocked_body_in_diagnostics(self):
+        self.assertEqual(module.motion_stop_reason(True,True,True,False,True,False,True),
+                         'occupied_footprint')
+
+    def test_passed_obstacle_releases_caution_without_bypassing_rear_corner_braking(self):
+        self.assertEqual(module.close_clearance_scale([(-.20,.20)],.65,0.,0.,.38,.175),1.)
+        self.assertLess(module.close_clearance_scale([(.20,.20)],.65,0.,0.,.38,.175),1.)
+        self.assertLess(module.close_clearance_scale([(-.20,.20)],0.,0.,1.4,.38,.175),1.)
+        self.assertFalse(turn_is_clear([(-.20,.20)],.24,0.,-.65,.38,.175,1.))
+
     def test_resampling_a_static_slanted_surface_does_not_invent_approach(self):
         guard = module.ClosingApproach()
         for i in range(6):
@@ -142,8 +212,15 @@ class ReactiveSafetyTests(unittest.TestCase):
         close=module.close_clearance_scale([(.60,0.)],0.,0.,1.2,.45,.27)
         inside=module.close_clearance_scale([(.45,.28)],0.,0.,1.2,.45,.27)
         self.assertEqual(far,1.)
-        self.assertAlmostEqual(close,.65/1.2)
+        self.assertGreater(close,.65/1.2)
+        self.assertLess(close,.80/1.2)
         self.assertAlmostEqual(inside,.65/1.2)
+
+    def test_moderate_passing_gap_can_walk_faster_than_the_narrow_corridor(self):
+        narrow = .55*module.close_clearance_scale([(.2,.35)], .55, 0., 0., .45, .27)
+        moderate = .55*module.close_clearance_scale([(.2,.47)], .55, 0., 0., .45, .27)
+        self.assertAlmostEqual(narrow,.26)
+        self.assertGreater(moderate,.40)
 
     def test_yaw_reversal_during_caution_does_not_restart_the_forward_gait(self):
         ramp = module.SafetyRecoveryRamp()
@@ -235,17 +312,26 @@ class ReactiveSafetyTests(unittest.TestCase):
         self.assertEqual(braking_speed_scale(points,0.,0.,.3,.51,.33,.03),1.)
 
     def test_turn_recovery_stops_immediately_and_ignores_short_clear_windows(self):
-        hold = module.TurnRecoveryHold()
-        self.assertTrue(hold.allows(turning=True, permitted=True, now=1.00))
-        self.assertFalse(hold.allows(turning=True, permitted=False, now=1.01))
-        self.assertFalse(hold.allows(turning=True, permitted=True, now=1.02))
-        self.assertFalse(hold.allows(turning=True, permitted=True, now=1.10))
-        self.assertFalse(hold.allows(turning=True, permitted=False, now=1.11))
-        self.assertFalse(hold.allows(turning=True, permitted=True, now=1.12))
-        self.assertTrue(hold.allows(turning=True, permitted=True, now=1.23))
-        self.assertFalse(hold.allows(turning=True, permitted=False, now=1.24))
-        self.assertTrue(hold.allows(turning=False, permitted=True, now=1.25))
-        self.assertFalse(hold.allows(turning=True, permitted=True, now=1.50))
+        hold = module.ClearanceRecoveryHold()
+        self.assertTrue(hold.allows(moving=True, permitted=True, now=1.00))
+        self.assertFalse(hold.allows(moving=True, permitted=False, now=1.01))
+        self.assertFalse(hold.allows(moving=True, permitted=True, now=1.02))
+        self.assertFalse(hold.allows(moving=True, permitted=True, now=1.10))
+        self.assertFalse(hold.allows(moving=True, permitted=False, now=1.11))
+        self.assertFalse(hold.allows(moving=True, permitted=True, now=1.12))
+        self.assertTrue(hold.allows(moving=True, permitted=True, now=1.23))
+        self.assertFalse(hold.allows(moving=True, permitted=False, now=1.24))
+        self.assertTrue(hold.allows(moving=False, permitted=True, now=1.25))
+        self.assertFalse(hold.allows(moving=True, permitted=True, now=1.50))
+
+    def test_translation_recovery_requires_new_observed_scans(self):
+        hold = module.ClearanceRecoveryHold(clear_seconds=.08)
+        hold.block()
+        for _ in range(10):
+            self.assertFalse(hold.allows(True, True, 1.00))
+        self.assertFalse(hold.allows(True, True, 1.10, observed=False))
+        self.assertFalse(hold.allows(True, True, 1.20))
+        self.assertTrue(hold.allows(True, True, 1.30))
 
 
 if __name__ == '__main__': unittest.main()

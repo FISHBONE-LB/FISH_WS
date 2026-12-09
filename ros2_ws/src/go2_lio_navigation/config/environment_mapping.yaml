@@ -4,15 +4,30 @@ environment_mapper:
     odom_frame: odom_lio
     # Persistent reference mapping is independent of the 8 Hz live Nav2 layer.
     # Rebuild corrected geometry only when keyframes or graph poses change.
-    # 333 ms updates keep the growing map responsive without rebuilding the
-    # complete history at the 8 Hz local-controller frequency.
-    update_rate: 3.0
+    # Check for changed keyframes every 250 ms; unchanged tiles stay cached.
+    # Live terrain/obstacles are independent of this reference publication.
+    update_rate: 4.0
     # Walls/furniture are a reference view, not the immediate obstacle sensor.
     # Avoid sorting and serializing the full historical cloud every terrain tick.
-    cloud_publish_rate: 1.0
-    resolution: 0.15
-    keyframe_voxel_size: 0.10
-    mapping_range: 8.0
+    cloud_publish_rate: 2.0
+    resolution: 0.10
+    keyframe_voxel_size: 0.05
+    # Refresh the active graph anchor from a bounded scan window even at rest.
+    # This replaces observations without creating stationary graph vertices.
+    keyframe_refresh_period: 0.5
+    keyframe_refresh_window: 0.60
+    # Near-body structure needs a translated view of the same world voxel
+    # before entering the static reference. Ground and distant observations
+    # remain immediate; live perception and safety memory are independent.
+    reference_structure_confirmation: true
+    reference_near_radius: 1.0
+    reference_view_baseline: 0.20
+    # Merge small height differences into a measured local floor plane (metres).
+    flat_ground_tolerance: 0.05
+    # Merge a second low historical band only over a measured floor patch.
+    overlapping_floor_tolerance: 0.08
+    # Reference integration radius only; localization and 5 m safety sensing stay intact.
+    mapping_range: 6.0
     min_sensor_height: -1.40
     max_sensor_height: 1.50
     max_keyframes: 400

@@ -13,7 +13,7 @@ if os.environ.get('ROS_DOMAIN_ID')!='87' or os.environ.get('ROS_LOCALHOST_ONLY')
     raise SystemExit('Requires isolated ROS_DOMAIN_ID=87 and ROS_LOCALHOST_ONLY=1')
 os.environ['CYCLONEDDS_URI']=(
     '<CycloneDDS><Domain><General><AllowMulticast>false</AllowMulticast></General>'
-    '<Discovery><ParticipantIndex>auto</ParticipantIndex><Peers><Peer Address="127.0.0.1"/>'
+    '<Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>32</MaxAutoParticipantIndex><Peers><Peer Address="127.0.0.1"/>'
     '</Peers></Discovery></Domain></CycloneDDS>')
 sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'go2_navigation/test'))
 from check_obstacle_pipeline import Fixture,cloud_message
@@ -116,7 +116,8 @@ def obstacle_refresh(f,start):
                                 for y in np.linspace(-1.,1.,21)])
     f.extra_points=[[1.6,1.6,f.floor_z+h] for h in (.11,.30,.50)]
     start(['ros2','launch','go2_navigation','go2_nav2.launch.py',
-           'mapping_mode:=true','lio_mode:=true','log_level:=error'])
+           'mapping_mode:=true','lio_mode:=true','log_level:=error',
+           'use_composition:='+('false' if '--standalone' in sys.argv else 'true')])
     f.until(lambda:f.memory_map is not None and f.costmap is not None,timeout=25.)
     def region_count():
         m=f.costmap
@@ -178,7 +179,8 @@ def dynamic_crossing(f,start,executable,memory):
         f.extra_points += [[x,y,f.floor_z+h] for x in np.arange(.7,1.31,.05)
                           for y in np.arange(.45,1.06,.05) for h in (.12,.35,.6)]
     start(['ros2','launch','go2_navigation','go2_nav2.launch.py',
-           'mapping_mode:=true','lio_mode:=true','log_level:=error'])
+           'mapping_mode:=true','lio_mode:=true','log_level:=error',
+           'use_composition:='+('false' if '--standalone' in sys.argv else 'true')])
     f.plan()
     def region_count(message,threshold=1):
         if message is None:return 0

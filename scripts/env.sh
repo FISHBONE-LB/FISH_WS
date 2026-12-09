@@ -87,7 +87,7 @@ fi
 # Request a large receive buffer for these DDS participants. The optional
 # config/99-go2-lidar-buffers.conf raises only the kernel upper bounds; keep
 # accepting the OS default on hosts where that tuning has not been installed.
-export CYCLONEDDS_URI="<CycloneDDS><Domain Id='any'><General><Interfaces><NetworkInterface name='${GO2_NETWORK_INTERFACE}' priority='default' multicast='default'/></Interfaces></General><Discovery><Peers><Peer Address='${GO2_IP}'/></Peers></Discovery><Internal><SocketReceiveBufferSize min='default' max='8MiB'/><SocketSendBufferSize min='64KiB' max='1MiB'/></Internal></Domain></CycloneDDS>"
+export CYCLONEDDS_URI="<CycloneDDS><Domain Id='any'><General><Interfaces><NetworkInterface name='${GO2_NETWORK_INTERFACE}' priority='default' multicast='default'/></Interfaces></General><Discovery><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>64</MaxAutoParticipantIndex><Peers><Peer Address='${GO2_IP}'/></Peers></Discovery><Internal><SocketReceiveBufferSize min='default' max='8MiB'/><SocketSendBufferSize min='64KiB' max='1MiB'/></Internal></Domain></CycloneDDS>"
 export GO2_HUMBLE_PROJECT_ROOT="${project_root}"
 export MPLCONFIGDIR="${MPLCONFIGDIR:-/tmp/go2-matplotlib-${UID:-1000}}"
 mkdir -p "${MPLCONFIGDIR}"

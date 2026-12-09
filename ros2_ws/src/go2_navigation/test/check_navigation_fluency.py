@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import sys
 import subprocess
 import tempfile
 import time
@@ -46,6 +47,8 @@ class World(Node):
         self.command = Twist()
         self.scan_enabled = True
         self.scan_extra = []
+        self.yaw_gait_deadband = 0.
+        self.unexecuted_yaw_direction = 0.
         self.points = np.empty((0, 2))
         self.history, self.modes, self.gate_diagnostics, self.trajectory_diagnostics = [], [], [], []
         self.body_footprint = None
@@ -79,6 +82,9 @@ class World(Node):
                              message.linear.x, message.angular.z))
 
     def corridor(self, width, yaw=.18):
+        # Let the preceding goal's smoother finish at its old pose. Teleporting
+        # first lets its residual velocity move the new tight-turn fixture.
+        self.wait(.35)
         self.x, self.y, self.yaw = 0., 0., yaw
         self.command = Twist()
         self.points = np.array([(x, sign * width / 2.) for x in np.arange(.8, 2.81, .02)
@@ -110,7 +116,13 @@ class World(Node):
         self.last = now
         self.x += self.command.linear.x * math.cos(self.yaw) * dt
         self.y += self.command.linear.x * math.sin(self.yaw) * dt
-        self.yaw += self.command.angular.z * dt
+        effective_yaw = (0. if abs(self.command.linear.x) < .05 and
+                         abs(self.command.angular.z) < self.yaw_gait_deadband
+                         else self.command.angular.z)
+        if (abs(self.command.linear.x)<.05 and
+                effective_yaw*self.unexecuted_yaw_direction>0.):
+            effective_yaw=0.
+        self.yaw += effective_yaw * dt
         stamp = (self.get_clock().now() - rclpy.duration.Duration(seconds=.04)).to_msg()
         tf = TransformStamped()
         tf.header.frame_id, tf.child_frame_id, tf.header.stamp = 'odom_lio', 'base_link', stamp
@@ -121,7 +133,8 @@ class World(Node):
         odom.header, odom.child_frame_id = tf.header, 'base_link'
         odom.pose.pose.position.x, odom.pose.pose.position.y = self.x, self.y
         odom.pose.pose.orientation = tf.transform.rotation
-        odom.twist.twist = self.command
+        odom.twist.twist.linear.x = self.command.linear.x
+        odom.twist.twist.angular.z = effective_yaw
         self.odom.publish(odom)
         if now >= self.next_scan:
             self.next_scan = now + 1. / 15.
@@ -176,7 +189,7 @@ class World(Node):
         self.until(future.done)
         assert future.result().success, (node, transition)
 
-    def follow(self, target=2.20):
+    def follow(self, target=2.20, jitter=0., waves=1.):
         request = FollowPath.Goal()
         request.controller_id, request.goal_checker_id = 'FollowPath', 'goal_checker'
         request.path.header.frame_id = 'odom_lio'
@@ -184,12 +197,88 @@ class World(Node):
             p = PoseStamped()
             p.header = request.path.header
             p.pose.position.x, p.pose.orientation.w = float(x), 1.
+            p.pose.position.y = jitter*math.sin(waves*math.pi*x/target)
             request.path.poses.append(p)
         future = self.action.send_goal_async(request)
         self.until(future.done)
         handle = future.result()
         assert handle.accepted
         return handle.get_result_async()
+
+
+def check_turn_continuity(world, log_dir):
+    """Use production LIO tuning and a physical pure-yaw deadband."""
+    metrics = {}
+    world.yaw_gait_deadband = .30
+    for yaw in (1.8, -1.8):
+        world.corridor(8., yaw=yaw)
+        world.wait(.4)
+        started = time.monotonic()
+        result = world.follow(target=2.4)
+        world.until(lambda: world.command.linear.x >= .22, 5.)
+        handover = time.monotonic()-started
+        world.until(result.done, 15.)
+        assert result.result().status == 4, ('turn goal', yaw, world.x, world.y)
+        metrics['left' if yaw < 0. else 'right'] = {'walking_after_seconds': handover}
+        print('PASS yaw deadband %.2f: initial %.2f rad, walking after %.3f s, arrival' %
+              (world.yaw_gait_deadband, yaw, handover), flush=True)
+    world.yaw_gait_deadband = 0.
+    world.corridor(8.,yaw=-.90)
+    world.unexecuted_yaw_direction=1.
+    world.wait(.4)
+    started=time.monotonic();result=world.follow(target=2.4)
+    next_replan=started+.2
+    while math.hypot(world.x,world.y)<=.08 and world.yaw>=-1.02 and time.monotonic()-started<7.:
+        rclpy.spin_once(world,timeout_sec=.01)
+        if time.monotonic()>=next_replan:
+            result=world.follow(target=2.4);next_replan=time.monotonic()+.2
+    recovery=time.monotonic()-started
+    assert math.hypot(world.x,world.y)>.08 or world.yaw<-1.02, (
+        'Unexecuted yaw did not select a checked alternative',world.x,world.y,world.yaw)
+    world.until(result.done,30.)
+    assert result.result().status==4,('Unexecuted yaw recovery goal',world.x,world.y,world.yaw)
+    metrics['unexecuted_turn']={'alternative_progress_after_seconds':recovery,
+                               'manual_intervention':False}
+    world.unexecuted_yaw_direction=0.
+    print('PASS unexecuted turn: checked recovery after %.3f s despite 5 Hz replans, no joystick' %
+          recovery,flush=True)
+    world.corridor(8., yaw=.15)
+    # Alternating observed posts beside a smooth S route. The body's collision
+    # assertion in World.step is independent of both controller and costmap.
+    world.points = np.array([(x+dx, y+dy)
+                             for x, y in ((1.0, -.35), (2.0, .35), (3.0, -.35))
+                             for dx, dy in ((-.06, 0.), (0., -.06), (.06, 0.), (0., .06))])
+    world.publish_map()
+    world.wait(.5)
+    started = time.monotonic()
+    result = world.follow(target=3.6, jitter=.18, waves=2.)
+    next_replan = started+.2
+    replans = 0
+    while not result.done() and time.monotonic()-started < 30.:
+        rclpy.spin_once(world, timeout_sec=.01)
+        if time.monotonic() >= next_replan:
+            replans += 1
+            result = world.follow(target=3.6, jitter=.18+(.01 if replans % 2 else -.01), waves=2.)
+            next_replan = time.monotonic()+.2
+    assert result.done() and result.result().status == 4, ('S route', world.x, world.y)
+    rows = [r for r in world.history if r[0] >= started and .6 <= r[1] <= 2.8]
+    assert rows
+    pauses = []
+    stopped_at = None
+    for row in rows:
+        if row[4] < .05:
+            if stopped_at is None: stopped_at = row[0]
+        elif stopped_at is not None:
+            pauses.append(row[0]-stopped_at)
+            stopped_at = None
+    if stopped_at is not None: pauses.append(rows[-1][0]-stopped_at)
+    metrics['s_route'] = {
+        'replans': replans, 'mean_forward_mps': float(np.mean([r[4] for r in rows])),
+        'pause_count': len(pauses), 'longest_pause_seconds': max(pauses, default=0.),
+    }
+    (log_dir/'turn_continuity.json').write_text(json.dumps(metrics, indent=2)+'\n')
+    assert max(pauses, default=0.) < .20, ('repeated pauses on S route', metrics)
+    print('PASS S route with observed staggered posts: '+json.dumps(metrics['s_route']), flush=True)
 
 
 def main():
@@ -216,6 +305,9 @@ def main():
         # exercising the narrower, physically impassable corridor below.
         'corridor_max_width': .55,
     })
+    if '--turn-continuity' in sys.argv:
+        from go2_navigation.terrain_profiles import lio_dwb_tuning
+        config['controller_server']['ros__parameters']['FollowPath'].update(lio_dwb_tuning())
     log_dir = root / 'reports' / ('navigation_fluency_' + time.strftime('%Y%m%d_%H%M%S'))
     log_dir.mkdir(parents=True, exist_ok=False)
     children, logs = [], []
@@ -248,6 +340,9 @@ def main():
                 world.lifecycle(name, Transition.TRANSITION_ACTIVATE)
             world.until(world.action.server_is_ready)
             world.wait(.5)
+            if '--turn-continuity' in sys.argv:
+                check_turn_continuity(world, log_dir)
+                return
             start = time.monotonic()
             result = world.follow()
             next_replan = time.monotonic() + .5
@@ -273,6 +368,41 @@ def main():
             assert world.trajectory_diagnostics, 'Critic diagnostics not published'
             print('PASS 72 cm corridor: %d replans, no cruise stop/creep, %.2f s' %
                   (replans, time.monotonic() - start), flush=True)
+            world.corridor(8., yaw=0.)
+            world.wait(.4)
+            open_start = time.monotonic()
+            result = world.follow(target=3.6)
+            next_open_replan = open_start+.2
+            open_replans = 0
+            while not result.done() and time.monotonic()-open_start < 15.:
+                rclpy.spin_once(world, timeout_sec=.01)
+                if time.monotonic() >= next_open_replan:
+                    open_replans += 1
+                    result = world.follow(target=3.6, jitter=.04 if open_replans % 2 else -.04)
+                    next_open_replan = time.monotonic()+.2
+            assert result.done() and result.result().status == 4, ('open goal', world.x, world.y)
+            open_rows = [r for r in world.history if r[0] >= open_start and .8 <= r[1] <= 2.5]
+            assert len(open_rows) >= 40
+            assert all(r[4] >= .20 for r in open_rows), ('open cruise stop', min(r[4] for r in open_rows))
+            open_mean = float(np.mean([r[4] for r in open_rows]))
+            assert open_mean >= .45, ('unnecessary open-space slowdown', open_mean)
+            print('PASS open straight cruise: %d replans at 5 Hz, mean %.3f m/s, no stop/creep' %
+                  (open_replans, open_mean), flush=True)
+
+            # User clearance is measured from the body EDGE, not its centre.
+            world.corridor(2.*(world.half_width+.50),yaw=0.)
+            world.wait(.4)
+            edge_start=time.monotonic()
+            result=world.follow(target=3.6)
+            world.until(lambda:result.done(),18.)
+            assert result.result().status==4,('50 cm body-edge goal',world.x,world.y)
+            edge_rows=[r for r in world.history if r[0]>=edge_start and .8<=r[1]<=2.5]
+            assert len(edge_rows)>=40
+            edge_mean=float(np.mean([r[4] for r in edge_rows]))
+            assert min(r[4] for r in edge_rows)>=.22,('body-edge cruise paused',edge_rows)
+            assert edge_mean>=.55,('body-edge cruise too slow',edge_mean)
+            print('PASS 50 cm body-edge clearance on both sides: mean %.3f m/s, no pause' %
+                  edge_mean,flush=True)
 
             if point_planning:
                 world.corridor(1.0, yaw=1.80)
@@ -289,6 +419,28 @@ def main():
                 world.until(result.done, 20.)
                 assert result.result().status == 4
                 print('PASS preferred turn starts after a temporarily blocked alignment', flush=True)
+
+                # Both rear corners block a pivot at the starting pose. The front is
+                # open, and a short walk creates room to align with the same route.
+                world.corridor(1.0, yaw=1.45)
+                c, s = math.cos(world.yaw), math.sin(world.yaw)
+                rear_x = -world.rear + .035
+                rear_y = world.half_width + .025
+                world.points = np.array([(c * rear_x - s * y, s * rear_x + c * y)
+                                         for y in (-rear_y, rear_y)])
+                world.publish_map()
+                world.wait(.4)
+                first_mode = len(world.modes)
+                first_sample = len(world.history)
+                result = world.follow(target=2.25)
+                world.until(lambda: any(m['mode'] == 'turn_reposition'
+                                        for m in world.modes[first_mode:]), 3.)
+                world.until(result.done, 20.)
+                assert result.result().status == 4, ('tight turn', world.x, world.y, world.yaw)
+                following = world.history[first_sample:]
+                first_pivot = next(row for row in following if abs(row[5]) > .14 and row[4] < .06)
+                assert .025 <= math.hypot(*first_pivot[1:3]) <= .31, first_pivot
+                print('PASS tight turn: guarded forward reposition, pivot and arrival', flush=True)
 
             if point_planning:
                 for width in (1.0, .60, .50):
@@ -317,12 +469,16 @@ def main():
             danger = time.monotonic()
             world.until(lambda: world.command.linear.x == 0., .20)
             reaction = time.monotonic() - danger
+            world.wait(2.8)
+            assert not result.done(), 'A transient protected-body hold must retain the path'
+            assert world.command.linear.x==0. and world.command.angular.z==0.
             world.scan_extra = []
             world.until(lambda: world.command.linear.x > .22)
             world.until(result.done, 20.)
             assert result.result().status == 4
             print('PASS cached geometry: scan loss stops, fresh scan recovers and reaches goal', flush=True)
             print('PASS one new return inside protected footprint stops in %.3f s' % reaction, flush=True)
+            print('PASS 2.8 s body-obstacle hold keeps the goal and resumes after clearance',flush=True)
 
             blocked_width = 2. * world.half_width - .04
             world.corridor(blocked_width, yaw=0.)
@@ -340,6 +496,7 @@ def main():
             report = {'point_planning': point_planning,
                       'physical_rectangle': [world.front, world.rear, world.half_width],
                       'replans': replans, 'corridor_min_cruise_speed': min(r[4] for r in rows),
+                      'body_edge_50cm_mean_cruise_speed':edge_mean,
                       'controller_modes': sorted({m['mode'] for m in world.modes}),
                       'gate': world.gate_diagnostics[-1], 'logs': str(log_dir)}
             (log_dir / 'result.json').write_text(json.dumps(report, indent=2) + '\n')

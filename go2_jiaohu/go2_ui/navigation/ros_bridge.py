@@ -16,18 +16,23 @@ from array import array
 from typing import Any
 
 from PyQt5.QtCore import QThread, pyqtSignal
+from go2_ui.navigation.rviz_view import (
+    LIVE_VOXEL_TOPIC, STRUCTURE_VOXEL_TOPIC,
+)
 
 ROS_IMPORT_ERROR = ""
 try:
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
     from action_msgs.srv import CancelGoal
-    from geometry_msgs.msg import Twist
+    from geometry_msgs.msg import PoseStamped, Twist
     from nav2_msgs.action import NavigateToPose
     from nav2_msgs.srv import ManageLifecycleNodes
     from lifecycle_msgs.srv import GetState
     from std_msgs.msg import Bool, String
     from nav_msgs.msg import OccupancyGrid, Odometry, Path
+    from sensor_msgs.msg import PointCloud2
+    from go2_navigation.driving_cloud import historical_layers, live_scan_stamp, RollingLiveVoxels
     from rclpy.action import ActionClient
     from rclpy.context import Context
     from rclpy.duration import Duration
@@ -35,7 +40,7 @@ try:
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
     from rclpy.time import Time
-    from tf2_ros import Buffer, TransformListener
+    from tf2_ros import Buffer, TransformException, TransformListener
     from std_srvs.srv import Trigger
 
     ROS_AVAILABLE = True
@@ -190,6 +195,15 @@ class RosNavigationWorker(QThread):
         self._node.create_subscription(OccupancyGrid, "/safety/navigation_global", self._on_map, map_qos)
         self._node.create_subscription(Odometry, "/odom", self._on_odom, pose_qos)
         self._node.create_subscription(Path, "/plan", self._on_path, pose_qos)
+        self._driving_cloud_pub = self._node.create_publisher(PointCloud2, LIVE_VOXEL_TOPIC, 1)
+        self._structure_cloud_pub = self._node.create_publisher(PointCloud2, STRUCTURE_VOXEL_TOPIC, map_qos)
+        self._structure_lod_pubs = [self._node.create_publisher(
+            PointCloud2,STRUCTURE_VOXEL_TOPIC+suffix,map_qos) for suffix in ('_medium','_far')]
+        self._driving_subs = []
+        self._driving_scan = self._driving_ground = None
+        self._live_voxels = RollingLiveVoxels()
+        self._structure_cloud = None
+        self._node.create_timer(1./15., self._update_driving_display)
 
         # Display poses and paths in the received LIO map frame. RViz handles
         # its own fixed-frame transforms independently with the existing config.
@@ -222,6 +236,65 @@ class RosNavigationWorker(QThread):
         for action in ('spin', 'drive_on_heading', 'backup'):
             self._node.create_subscription(GoalStatusArray, f'/{action}/_action/status',
                 lambda msg, name=action: self._on_behavior_status(name, msg), map_qos)
+
+    def _update_driving_display(self):
+        active = (self._driving_cloud_pub.get_subscription_count() or
+                  self._structure_cloud_pub.get_subscription_count() or
+                  any(p.get_subscription_count() for p in self._structure_lod_pubs))
+        if not active:
+            for subscription in self._driving_subs:
+                self._node.destroy_subscription(subscription)
+            self._driving_subs.clear()
+            self._driving_scan = self._driving_ground = None
+            self._live_voxels.reset()
+            return
+        if not self._driving_subs:
+            history_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+            live_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
+            self._driving_subs = [
+                self._node.create_subscription(PointCloud2, '/mapping/historical_structure',
+                                               self._on_driving_structure, history_qos),
+                self._node.create_subscription(PointCloud2, '/obstacles/deskewed',
+                                               lambda m: setattr(self, '_driving_scan', m), live_qos),
+                self._node.create_subscription(PoseStamped, '/perception/deskewed_ground_plane',
+                                               lambda m: setattr(self, '_driving_ground', m), live_qos),
+            ]
+        empty = self._live_voxels.expire(self._node.get_clock().now(),
+                                       force=self._localization_valid is not True)
+        if empty is not None:
+            self._driving_cloud_pub.publish(empty)
+        if self._localization_valid is True and self._driving_scan is not None:
+            self._publish_driving_obstacles()
+
+    def _on_driving_structure(self, message):
+        try:
+            layers = historical_layers(message)
+            previous = self._structure_cloud
+            if previous is None or any(a.data!=b.data or a.header.frame_id!=b.header.frame_id
+                                       for a,b in zip(previous,layers)):
+                publishers=[self._structure_cloud_pub]+getattr(self,'_structure_lod_pubs',[])
+                for publisher,display in zip(publishers,layers):publisher.publish(display)
+                self._structure_cloud = layers
+        except (AssertionError, BufferError, KeyError, TypeError, ValueError) as error:
+            self.log_message.emit(f'3D 底图无法读取点云 · {error}')
+
+    def _publish_driving_obstacles(self):
+        message = self._driving_scan
+        ground = self._driving_ground
+        stamp, discard = live_scan_stamp(message, ground, self._node.get_clock().now())
+        if discard:
+            self._driving_scan = None
+        if stamp is None:
+            return
+        try:
+            tf = self._tf_buffer.lookup_transform('odom_lio', message.header.frame_id, stamp).transform
+        except TransformException:
+            return
+        self._driving_scan = None
+        try:
+            self._driving_cloud_pub.publish(self._live_voxels.update(message, ground, tf))
+        except (AssertionError, BufferError, KeyError, TypeError, ValueError) as error:
+            self.log_message.emit(f'实时障碍显示无法读取点云 · {error}')
 
     def _drain_commands(self) -> None:
         for _ in range(30):

@@ -113,6 +113,7 @@ class VideoWidget(QWidget):
         self._scaled_pixmap = None
         self._scaled_source_id = 0
         self._last_update_time = 0
+        self._preview_frame_at = -float('inf')
 
         QTimer.singleShot(500, self._start_camera)
 
@@ -317,6 +318,7 @@ class VideoWidget(QWidget):
             self.frame_size_changed.emit(w, h)
         qt_img = QImage(frame.data, w, h, frame.strides[0], QImage.Format_BGR888)
         self._pixmap = QPixmap.fromImage(qt_img)
+        self._preview_frame_at = time.monotonic()
         self._scaled_source_id += 1
         self._placeholder = False
         self.update()
@@ -350,6 +352,12 @@ class VideoWidget(QWidget):
         if self._last_bgr_frame is not None:
             return self._last_bgr_frame.copy()
         return None
+
+    def preview_frame(self):
+        """Share the already decoded image with the navigation page."""
+        if self._placeholder or time.monotonic() - self._preview_frame_at > .8:
+            return None, self._status_text
+        return self._pixmap, self._status_text
 
     def shutdown(self):
         self._timer.stop()

@@ -90,7 +90,7 @@ Visualization Manager:
     Position Transformer: XYZ
     Selectable: true
     Size (Pixels): 3
-    Size (m): 0.165
+    Size (m): 0.095
     Style: Flat Squares
     Topic:
       Depth: 1
@@ -330,7 +330,7 @@ Visualization Manager:
     Buffer Length: 1
     Class: rviz_default_plugins/Path
     Color: 75; 175; 225
-    Enabled: true
+    Enabled: false
     Head Diameter: 0.30000001192092896
     Head Length: 0.20000000298023224
     Length: 0.30000001192092896
@@ -353,7 +353,7 @@ Visualization Manager:
       History Policy: Keep Last
       Reliability Policy: Reliable
       Value: /loop_closure/corrected_path
-    Value: true
+    Value: false
   - Alpha: 1
     Class: rviz_default_plugins/Polygon
     Color: 245; 170; 55

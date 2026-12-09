@@ -23,7 +23,10 @@ def fixture():
     stamp = source.header.stamp
     node = SimpleNamespace(localized=False, pose=(0.,0.,0.), fault=None,
         maps={'local': source}, map_resolutions={'local': .04}, published_maps={},
-        map_publishers={'local': Mock()}, cpu_budget=SimpleNamespace(last_jobs={}),
+        published_map_content={}, prepared_maps={}, occupancy_revision=0,
+        navigation_publish_rate=15.,
+        geometry_snapshot=lambda: np.empty((0, 7)), frame='odom_lio',
+        map_publishers={'local': Mock()}, cpu_budget=SimpleNamespace(last_jobs={}, due=lambda *_a, **_kw: True),
         get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: stamp)),
         memory=SimpleNamespace(cells={(1,1): ('keep',)}))
     return node, source
@@ -53,6 +56,24 @@ def test_localization_loss_publishes_immediately():
     RememberedObstacles.on_localization_valid(node, Bool(data=False))
     assert node.localized is False
     node.publish_maps.assert_called_once_with(force=True)
+
+
+def test_unchanged_occupancy_does_not_churn_inflation_and_clear_publishes_immediately():
+    node, source = fixture()
+    node.localized = True
+    source.data = [0, 0, -1, 90]
+    node.geometry_snapshot = lambda: np.array([[1.25, .02, 0., 0., 0., 0., .4]])
+    RememberedObstacles.publish_maps(node)
+    node.occupancy_revision += 1
+    RememberedObstacles.publish_maps(node)
+    publisher = node.map_publishers['local'].publish
+    assert publisher.call_count == 1
+    assert list(publisher.call_args.args[0].data).count(100) == 1
+    node.geometry_snapshot = lambda: np.empty((0, 7))
+    node.occupancy_revision += 1
+    RememberedObstacles.publish_maps(node, force=True)
+    assert publisher.call_count == 2
+    assert 100 not in publisher.call_args.args[0].data
 
 
 def test_historical_color_overlay_is_cleared_and_ignores_queued_old_clouds():

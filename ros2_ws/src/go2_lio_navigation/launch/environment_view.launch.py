@@ -30,7 +30,6 @@ def generate_launch_description():
     terrain_display = Node(
         package='go2_lio_navigation', executable='environment_terrain_display.py',
         name='environment_terrain_display', output='screen',
-        parameters=[{'display_resolution': .175}],
     )
     return LaunchDescription([
         DeclareLaunchArgument('parent_launch_pid', default_value='0'),

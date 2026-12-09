@@ -18,7 +18,19 @@ public:
     resetMaps();
     double lo_x=std::numeric_limits<double>::max(),lo_y=lo_x;
     double hi_x=std::numeric_limits<double>::lowest(),hi_y=hi_x;
-    nav2_costmap_2d::ObstacleLayer::updateBounds(x,y,yaw,&lo_x,&lo_y,&hi_x,&hi_y);
+    const bool scan_current = std::all_of(marking_buffers_.begin(), marking_buffers_.end(),
+      [](const auto & buffer) {
+        std::lock_guard<nav2_costmap_2d::ObservationBuffer> lock(*buffer);
+        return buffer->isCurrent();
+      });
+    if (scan_current) {
+      nav2_costmap_2d::ObstacleLayer::updateBounds(x,y,yaw,&lo_x,&lo_y,&hi_x,&hi_y);
+    } else {
+      // Nav2's latest-only buffer retains its last cloud even after dropout.
+      // Withdraw these scan-only marks and let the terrain and verified memory
+      // rebuild the affected bounds. Continue reporting the layer as stale.
+      current_ = false;
+    }
     // Updating the previous bounds makes the master rebuild vacated cells
     // from current terrain + persistent memory, including inflation halos.
     *min_x=std::min({*min_x,lo_x,previous_min_x_});

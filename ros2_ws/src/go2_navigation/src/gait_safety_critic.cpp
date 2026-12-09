@@ -27,9 +27,13 @@ public:
     minimum_ = parameter("minimum_translation", 0.22);
     history_timeout_ = parameter("history_timeout", 0.5);
     turn_commitment_seconds_ = parameter("turn_commitment_seconds", 2.0);
+    preferred_cruise_ = parameter("preferred_cruise_speed", 0.65);
+    cruise_weight_ = parameter("cruise_weight", 2.0);
     if (!std::isfinite(minimum_) || minimum_ <= 0.0 ||
       !std::isfinite(history_timeout_) || history_timeout_ <= 0.0 ||
-      !std::isfinite(turn_commitment_seconds_) || turn_commitment_seconds_ < 0.0)
+      !std::isfinite(turn_commitment_seconds_) || turn_commitment_seconds_ < 0.0 ||
+      !std::isfinite(preferred_cruise_) || preferred_cruise_ <= 0. ||
+      !std::isfinite(cruise_weight_) || cruise_weight_ < 0.)
     {throw std::runtime_error("Invalid gait safety critic parameters");}
     clock_ = node->get_clock();
     execution_safety_ = std::make_unique<ExecutionSafety>(
@@ -49,22 +53,33 @@ public:
     const double now = clock_->now().seconds();
     if (!have_goal_ || std::hypot(goal.x - goal_.x, goal.y - goal_.y) > 0.15 ||
       now < previous_time_ || now - previous_time_ > history_timeout_)
-    {have_previous_ = false; turn_commitment_.reset();}
+    {have_previous_ = false; turn_commitment_.reset(); turn_progress_.reset();}
     evaluation_time_ = now;
+    evaluation_yaw_ = pose.theta;
+    turn_progress_.observe(pose.theta,now);
+    if (turn_progress_.progressed()) {
+      turn_commitment_.observed_progress(now,turn_commitment_seconds_);
+    }
     goal_ = goal; have_goal_ = true;
+    cruise_active_ = std::hypot(goal.x-pose.x, goal.y-pose.y) > 1.0;
     execution_ = execution_safety_->snapshot(
       costmap_ros_->getGlobalFrameID(), pose.x, pose.y, pose.theta);
     const auto footprint = execution_.enabled ?
       std::make_pair(execution_.half_length, execution_.half_width) :
       footprint_half_extents(costmap_ros_->getRobotFootprint());
-    const auto points = execution_.enabled ? execution_.points :
+    const auto costmap_points = execution_.enabled ? std::vector<ObstaclePoint>{} :
       local_obstacles(*costmap_ros_->getCostmap(), pose.x, pose.y,
       pose.theta, costmap_ros_->getLayeredCostmap()->isTrackingUnknown());
+    const auto & points = execution_.enabled ? execution_.points : costmap_points;
     limits_ = clearance_limits(points, footprint.first, footprint.second);
     turn_limits_ = clearance_limits(points, footprint.first, footprint.second, true);
+    // Every accepted sample is bounded by these speed limits. Cull points
+    // outside the longest possible contact horizon once for all the samples.
+    execution_.discard_points_outside_command_horizon(
+      limits_.linear + 1.e-5, std::max(limits_.angular, turn_limits_.angular) + 1.e-5);
     // Only commit while the previous same-side gait remains executable NOW.
     // Do not forbid an escape because the old side became occupied/stale.
-    committed_turn_clear_ = have_previous_ && execution_.enabled &&
+    committed_turn_clear_ = have_previous_ && execution_.enabled && !turn_progress_.stalled() &&
       std::hypot(previous_.x, previous_.y) < 1.e-5 &&
       std::abs(previous_.theta) <= turn_limits_.angular + 1.e-5 &&
       execution_.allows(0., 0., previous_.theta);
@@ -97,8 +112,14 @@ public:
       throw dwb_core::IllegalTrajectoryException(
               name_, "Opposite pure turn deferred while committed direction remains collision-free");
     }
-    return have_previous_ ? continuity_cost(v.x, v.y, v.theta,
+    if (!turn_progress_.permits(v.x,v.y,v.theta)) {
+      ++rejected_turn_;
+      throw dwb_core::IllegalTrajectoryException(name_,"Pure turn has no measured yaw progress");
+    }
+    const double continuity = have_previous_ ? continuity_cost(v.x, v.y, v.theta,
       previous_.x, previous_.y, previous_.theta) : 0.0;
+    return continuity + (cruise_active_ ? cruise_weight_ *
+      cruise_speed_cost(speed, limits_.linear, preferred_cruise_) : 0.0);
   }
 
   void debrief(const nav_2d_msgs::msg::Twist2D & command) override
@@ -106,6 +127,7 @@ public:
     previous_ = command; previous_time_ = clock_->now().seconds(); have_previous_ = true;
     turn_commitment_.record(command.x, command.y, command.theta,
       previous_time_, turn_commitment_seconds_);
+    turn_progress_.record(command.x,command.y,command.theta,evaluation_yaw_,previous_time_);
     if (previous_time_ - last_diagnostic_ >= 0.5) {
       last_diagnostic_ = previous_time_;
       std::ostringstream out;
@@ -114,6 +136,7 @@ public:
           << ",\"rejected_execution\":" << rejected_execution_
           << ",\"rejected_turn_reversal\":" << rejected_turn_
           << ",\"turn_direction\":" << turn_commitment_.direction()
+          << ",\"turn_stalled\":" << (turn_progress_.stalled() ? "true" : "false")
           << ",\"execution_ready\":" << (execution_.ready ? "true" : "false")
           << ",\"command\":[" << command.x << ',' << command.theta << "]}";
       std_msgs::msg::String message; message.data = out.str(); diagnostics_->publish(message);
@@ -122,6 +145,8 @@ public:
 
 private:
   MotionLimits limits_, turn_limits_;
+  double preferred_cruise_{.65}, cruise_weight_{2.0};
+  bool cruise_active_{false};
   std::unique_ptr<ExecutionSafety> execution_safety_;
   ExecutionContext execution_;
   geometry_msgs::msg::Pose2D goal_;
@@ -131,6 +156,8 @@ private:
   double turn_commitment_seconds_{2.0}, evaluation_time_{0.0};
   bool committed_turn_clear_{false};
   PureTurnCommitment turn_commitment_;
+  PureTurnProgress turn_progress_;
+  double evaluation_yaw_{0.};
   unsigned int candidates_{0}, rejected_{0}, rejected_execution_{0}, rejected_turn_{0};
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_;

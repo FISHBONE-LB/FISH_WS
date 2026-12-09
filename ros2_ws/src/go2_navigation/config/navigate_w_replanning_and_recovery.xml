@@ -1,25 +1,43 @@
-<!--
-  Replan at 2 Hz. Wait briefly on failure instead of clearing a real obstacle
-  out of the costmap. Keep the goal through up to 10 recovery waits
-  so a person crossing/occupying the goal briefly does not abandon navigation.
-  Persistent failures still terminate; cancel and new goals remain interruptible.
--->
+<!-- Controller failure: wait, then collision-checked half-turn and retry.
+     Planner/occupied-goal failure: bounded wait only. No costmap clearing. -->
 <root main_tree_to_execute="MainTree">
   <BehaviorTree ID="MainTree">
     <RecoveryNode number_of_retries="10" name="NavigateRecovery">
       <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="2.0">
+        <RateController hz="5.0">
           <Sequence>
-            <LatestGoalPose input="{goal}" output="{planning_goal}"/>
-            <ComputePathToPose server_timeout="1000" goal="{planning_goal}" path="{path}" planner_id="GridBased"/>
+            <LatestGoalPose input="{goal}" output="{planning_goal}" />
+            <Fallback>
+              <Sequence>
+                <PathEndsAtGoal path="{path}" goal="{planning_goal}" />
+                <Inverter>
+                  <PathExpiringTimer seconds="3.0" path="{path}" />
+                </Inverter>
+                <TruncatePathLocal input_path="{path}" output_path="{validation_path}" distance_forward="4.0" distance_backward="0.0" />
+                <IsPathValid path="{validation_path}" server_timeout="{server_timeout}" />
+              </Sequence>
+              <ComputePathToPose server_timeout="1000" goal="{planning_goal}" path="{path}" planner_id="GridBased" />
+            </Fallback>
           </Sequence>
         </RateController>
-        <FollowPath server_timeout="1000" path="{path}" controller_id="FollowPath" goal_checker_id="goal_checker"/>
+        <RecoveryNode number_of_retries="2" name="FollowPathRecovery">
+          <FollowPath server_timeout="1000" path="{path}" controller_id="FollowPath" goal_checker_id="goal_checker" />
+          <ReactiveFallback name="ControllerRecovery">
+            <GoalUpdated />
+            <RoundRobin name="WaitThenTurn">
+              <Wait wait_duration="1" />
+              <Fallback name="CheckedHalfTurn">
+                <Spin spin_dist="3.14159265" time_allowance="12.0" server_timeout="1000" />
+                <Spin spin_dist="-3.14159265" time_allowance="12.0" server_timeout="1000" />
+                <Wait wait_duration="1" />
+              </Fallback>
+            </RoundRobin>
+          </ReactiveFallback>
+        </RecoveryNode>
       </PipelineSequence>
       <ReactiveFallback name="RecoveryFallback">
-        <GoalUpdated/>
-        <!-- Humble stores wait duration in integer seconds; 0.25 became zero. -->
-        <Wait wait_duration="1"/>
+        <GoalUpdated />
+        <Wait wait_duration="1" />
       </ReactiveFallback>
     </RecoveryNode>
   </BehaviorTree>
