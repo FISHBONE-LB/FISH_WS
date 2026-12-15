@@ -39,6 +39,7 @@ def main():
             '-r','ground_plane:=/test/aligned_ground',
             '-p','target_frame:=base_link_3d','-p','scan_frame:=base_link','-p','level_scan:=true',
             '-p','ground_filter_enabled:=true','-p','observed_free_space_only:=true',
+            '-p','observed_clearance_in_intensities:=true',
             '-p','require_ground_for_scan:=true',
             '-p','ground_pose_topic:=/Odometry_validated','-p','range_min:=0.25',
             '-p','range_max:=5.5','-p','point_spread_radius:=0.0',
@@ -123,6 +124,17 @@ def main():
         print('PASS tilted box scan aligns to full-pose world geometry within %.1f mm'%(1000*error.min()),flush=True)
         print('PASS measured XYZ remains physical; ground/self returns do not become obstacles',flush=True)
         print('PASS the real memory node and the levelled scan occupy the same world XY',flush=True)
+        free=latest['scan'];assert free.header.frame_id=='base_link'
+        assert len(free.intensities)==len(free.ranges)
+        finite=np.flatnonzero(np.isposinf(free.ranges) & (np.array(free.intensities)<0.))
+        assert len(finite)>10
+        observed=np.array([[-free.intensities[i]*math.cos(free.angle_min+i*free.angle_increment),
+                           -free.intensities[i]*math.sin(free.angle_min+i*free.angle_increment)] for i in finite])
+        from scipy.spatial import cKDTree
+        assert cKDTree(ground[:,:2]).query(observed)[0].max()<.04,'Floor visibility invented a range'
+        for i in finite:
+            assert not any(math.isfinite(v) for v in latest['scan'].ranges[max(0,i-2):i+3]),'Occluded floor authorized clearance'
+        print('PASS clearance rays retain actual floor distances, exact acquisition and level frame; obstacles veto them',flush=True)
         age[0]=.8
         end=time.monotonic()+.6;until(lambda:time.monotonic()>=end,timeout=1.)
         stamp=latest['scan'].header.stamp

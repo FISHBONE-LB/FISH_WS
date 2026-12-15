@@ -17,13 +17,14 @@ from typing import Any
 
 from PyQt5.QtCore import QThread, pyqtSignal
 from go2_ui.navigation.rviz_view import (
-    LIVE_VOXEL_TOPIC, STRUCTURE_VOXEL_TOPIC,
+    LIVE_VOXEL_TOPIC, STRUCTURE_VOXEL_TOPIC, TRACKING_DISPLAY_TOPIC,
 )
 
 ROS_IMPORT_ERROR = ""
 try:
     import rclpy
     from action_msgs.msg import GoalStatus, GoalStatusArray
+    from rcl_interfaces.msg import Log
     from action_msgs.srv import CancelGoal
     from geometry_msgs.msg import PoseStamped, Twist
     from nav2_msgs.action import NavigateToPose
@@ -115,6 +116,15 @@ class RosNavigationWorker(QThread):
         self._control_error = ''
         self._operator_stopped = False
         self._external_goal_active = False
+        self._active_navigation_ids = set()
+        self._tracking_display_pub = None
+        self._path_seen_at = None
+        self._tracking_frame = 'odom_lio'
+        self._tracking_since_ns = 0
+        self._planning_issue = ''
+        self._planning_issue_at = -math.inf
+        self._abort_notice = ''
+        self._abort_notice_until = -math.inf
         self._save_future = None
         self._save_deadline = 0.
         self._last_capabilities = None
@@ -194,7 +204,8 @@ class RosNavigationWorker(QThread):
         )
         self._node.create_subscription(OccupancyGrid, "/safety/navigation_global", self._on_map, map_qos)
         self._node.create_subscription(Odometry, "/odom", self._on_odom, pose_qos)
-        self._node.create_subscription(Path, "/plan", self._on_path, pose_qos)
+        self._tracking_display_pub = self._node.create_publisher(Path, TRACKING_DISPLAY_TOPIC, 1)
+        self._node.create_subscription(Path, "/navigation/tracking_path", self._on_path, 1)
         self._driving_cloud_pub = self._node.create_publisher(PointCloud2, LIVE_VOXEL_TOPIC, 1)
         self._structure_cloud_pub = self._node.create_publisher(PointCloud2, STRUCTURE_VOXEL_TOPIC, map_qos)
         self._structure_lod_pubs = [self._node.create_publisher(
@@ -229,8 +240,9 @@ class RosNavigationWorker(QThread):
             self._on_motion_diagnostics, qos_profile_sensor_data)
         self._node.create_subscription(String, '/safety/navigation_fault', self._on_fault, map_qos)
         self._node.create_subscription(GoalStatusArray, '/navigate_to_pose/_action/status',
-            lambda m: setattr(self, '_external_goal_active',
-                any(s.status in (1, 2, 3) for s in m.status_list)), map_qos)
+            self._on_navigation_status, map_qos)
+        # Volatile subscription avoids replaying failures from earlier runs.
+        self._node.create_subscription(Log, '/rosout', self._on_planner_log, 20)
         from go2_ui.navigation.relative_executor import RelativeNavigationExecutor
         self._relative_executor = RelativeNavigationExecutor(self)
         for action in ('spin', 'drive_on_heading', 'backup'):
@@ -238,6 +250,9 @@ class RosNavigationWorker(QThread):
                 lambda msg, name=action: self._on_behavior_status(name, msg), map_qos)
 
     def _update_driving_display(self):
+        if self._path_seen_at is not None and (
+                self._localization_valid is not True or time.monotonic() - self._path_seen_at > .75):
+            self._clear_tracking_path()
         active = (self._driving_cloud_pub.get_subscription_count() or
                   self._structure_cloud_pub.get_subscription_count() or
                   any(p.get_subscription_count() for p in self._structure_lod_pubs))
@@ -254,6 +269,8 @@ class RosNavigationWorker(QThread):
             self._driving_subs = [
                 self._node.create_subscription(PointCloud2, '/mapping/historical_structure',
                                                self._on_driving_structure, history_qos),
+                self._node.create_subscription(PointCloud2, '/visualization/confirmed_obstacle_cells',
+                                               self._live_voxels.on_memory, live_qos),
                 self._node.create_subscription(PointCloud2, '/obstacles/deskewed',
                                                lambda m: setattr(self, '_driving_scan', m), live_qos),
                 self._node.create_subscription(PoseStamped, '/perception/deskewed_ground_plane',
@@ -612,7 +629,30 @@ class RosNavigationWorker(QThread):
             map_frame=True,
         )
 
+    def _clear_tracking_path(self):
+        if self._path_seen_at is None:
+            return
+        self._path_seen_at = None
+        empty = Path()
+        empty.header.frame_id = self._tracking_frame
+        self._tracking_display_pub.publish(empty)
+        self.path_updated.emit([])
+
     def _on_path(self, msg) -> None:
+        # Ignore a queued suffix from a cancelled or superseded action.
+        if not self._external_goal_active or self._localization_valid is not True:
+            return
+        stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        if stamp < self._tracking_since_ns or not -50_000_000 <= (
+                self._node.get_clock().now().nanoseconds - stamp) <= 750_000_000:
+            return
+        if not msg.poses:
+            self._clear_tracking_path()
+            return
+        self._path_seen_at = time.monotonic()
+        self._tracking_frame = msg.header.frame_id
+        self._tracking_display_pub.publish(msg)
+        self._planning_issue = ''
         # Rendering thousands of nearly coincident poses adds no visible
         # precision. Keep at most about 600 evenly spaced display points.
         stride = max(1, len(msg.poses) // 600)
@@ -773,8 +813,9 @@ class RosNavigationWorker(QThread):
             }
             success, text = labels.get(status, (False, f"导航结束，状态码 {status}"))
             if status == GoalStatus.STATUS_ABORTED:
-                warning = self._motion_safety_warning(time.monotonic())
-                if warning and self._motion_diagnostics:
+                now = time.monotonic()
+                warning = self._recent_planning_issue(now) or self._motion_safety_warning(now)
+                if warning and (self._motion_diagnostics or self._planning_issue):
                     text += ' · ' + warning
             self.goal_finished.emit(success, text)
             if owner:
@@ -851,6 +892,62 @@ class RosNavigationWorker(QThread):
         if fault:
             self._fault_message = f'本体雷达时钟异常，需重启导航进程（{fault}）'
             self._fault_seen_at = time.monotonic()
+
+    def _on_navigation_status(self, message):
+        # Include goals sent through embedded RViz, which bypass the Qt
+        # action client. Ignore old terminal statuses retained by Nav2.
+        statuses = {bytes(s.goal_info.goal_id.uuid): s.status for s in message.status_list}
+        active = {key for key, status in statuses.items() if status in (1, 2, 3)}
+        if not active or active - self._active_navigation_ids:
+            self._clear_tracking_path()
+        if active - self._active_navigation_ids:
+            if self._tracking_display_pub is not None:
+                self._tracking_since_ns = self._node.get_clock().now().nanoseconds
+            self._planning_issue = self._abort_notice = ''
+        if not active and any(statuses.get(key) == GoalStatus.STATUS_ABORTED
+                              for key in self._active_navigation_ids):
+            now = time.monotonic()
+            issue = self._recent_planning_issue(now)
+            self._abort_notice = '导航已中止' + (' · ' + issue if issue else '')
+            self._abort_notice_until = now + 15.
+            self.log_message.emit(self._abort_notice)
+        self._active_navigation_ids = active
+        self._external_goal_active = bool(active)
+
+    def _on_planner_log(self, message):
+        if not self._external_goal_active or message.name.rsplit('.', 1)[-1] != 'planner_server':
+            return
+        text = message.msg.lower()
+        if 'goal is occupied' in text:
+            issue = '目标处机身空间不足'
+        elif 'no valid path found' in text:
+            issue = '未找到可通行路径'
+        else:
+            return
+        self._planning_issue = issue
+        self._planning_issue_at = time.monotonic()
+
+    def _recent_planning_issue(self, now):
+        return self._planning_issue if now - self._planning_issue_at < 2.5 else ''
+
+    def _navigation_notice(self, now):
+        # Operator feedback only. Never use past planner messages as a
+        # preflight block on new goals or to override a sensor fault.
+        if not self._external_goal_active:
+            return self._abort_notice if now < self._abort_notice_until else ''
+        issue = self._recent_planning_issue(now)
+        if issue:
+            return issue + ' · 正在重试'
+        if now - self._motion_diagnostics_at > 1.5:
+            return ''
+        return {
+            'execution_below_gait': '避障限速低于稳定步速，已暂停',
+            'memory_contact': '已记忆的障碍挡住当前路线',
+            'approach_contact': '前方过近，已暂停',
+            'turn_recovery_wait': '等待转向空间恢复',
+            'translation_recovery_wait': '等待通行空间恢复',
+            'rear_unobserved': '后方缺少有效观测，已暂停',
+        }.get(self._motion_diagnostics.get('stop_reason'), '')
 
     def _on_motion_diagnostics(self, message):
         try:
@@ -1008,7 +1105,7 @@ class RosNavigationWorker(QThread):
         elif paused or self._operator_stopped:
             state, text = 'paused', '导航已停止；定位和地图仍可查看'
         elif nav_ready and active and map_ok and pose_ok and self._localization_valid is True:
-            state, text = 'ready', 'Nav2、地图、位姿均正常'
+            state, text = 'ready', self._navigation_notice(now) or 'Nav2、地图、位姿均正常'
         else:
             missing = []
             if not nav_ready:

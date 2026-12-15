@@ -89,7 +89,13 @@ def test_global_path_replans_to_the_latest_goal_without_clearing_obstacles():
     planner = tree.find(".//RateController")
     assert float(planner.attrib["hz"]) == 5.0
     assert tree.find('.//IsPathValid') is not None
-    assert float(tree.find('.//PathExpiringTimer').attrib['seconds']) == 3.0
+    assert tree.find('.//PathExpiringTimer') is None
+    assert tree.find('.//CanReusePath') is not None
+    commit = tree.find('.//RememberPlanningGoal')
+    assert commit is not None
+    assert commit.attrib['candidate'] == tree.find('.//ComputePathToPose').attrib['path']
+    assert commit.attrib['path'] == tree.find('.//FollowPath').attrib['path']
+    assert commit.attrib['candidate'] != commit.attrib['path']
     latest = planner.find(".//LatestGoalPose")
     compute = planner.find(".//ComputePathToPose")
     assert latest.attrib["output"] == compute.attrib["goal"]

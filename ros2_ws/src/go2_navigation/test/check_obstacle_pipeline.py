@@ -13,11 +13,14 @@ import time
 
 from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from go2_navigation.safety_geometry import configured_protection
-from geometry_msgs.msg import Point32, PolygonStamped, PoseStamped, TransformStamped, Twist
+from geometry_msgs.msg import Point32, PolygonStamped, PoseStamped, TransformStamped, Twist, TwistStamped
 from lifecycle_msgs.msg import Transition
 from lifecycle_msgs.srv import ChangeState, GetState
 from map_msgs.msg import OccupancyGridUpdate
+from rcl_interfaces.srv import GetParameters
 from nav2_msgs.action import ComputePathToPose, FollowPath, NavigateToPose
+from nav2_msgs.srv import ManageLifecycleNodes
+from action_msgs.srv import CancelGoal
 from nav_msgs.msg import OccupancyGrid, Odometry, Path as NavPath
 import numpy as np
 import yaml
@@ -331,6 +334,7 @@ class Fixture(Node):
             details = ' (height=%s box=%s scan finite=%d inf=%d nan=%d)' % (
                 self.floor_z, self.box_x, np.isfinite(r).sum(),
                 np.isinf(r).sum(), np.isnan(r).sum())
+        details += f' command={self.safe} monitor={self.monitor_command}'
         if self.direct_sensors:
             details += f' controller={self.controller_state} safety={self.safety_state}'
         raise AssertionError('Timed out in isolated obstacle pipeline' + details)
@@ -396,14 +400,126 @@ def start_navigation(fixture, processes, use_composition=True):
         'ros2', 'launch', 'go2_navigation', 'go2_nav2.launch.py',
         'mapping_mode:=true', 'lio_mode:=true', 'use_obstacle_memory:='+str(with_memory).lower(),
         'use_composition:='+str(use_composition).lower(),
-        'log_level:=error'], start_new_session=True))
+        'log_level:=warn' if '--near-goal-cluster' in sys.argv else 'log_level:=error'], start_new_session=True))
+
+
+def check_rejected_gait(fixture):
+    # Inject only planner feedback on this isolated domain. The separate gate
+    # fixture tests that repeated measured vetoes actually publish this signal.
+    feedback = fixture.create_publisher(TwistStamped, '/safety/rejected_gait', 1)
+    fixture.wait_active('bt_navigator')
+    fixture.until(fixture.navigator.server_is_ready)
+    fixture.until(lambda: feedback.get_subscription_count() >= 2)
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = 0., 1.
+    goal.pose.pose.position.y = 0.
+    fixture.simulate_motion = True
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    fixture.until(lambda: fixture.raw_command.linear.x > .70 and fixture.x > .18)
+    blocked = TwistStamped()
+    blocked.header.frame_id = 'base_link'
+    blocked.twist = fixture.raw_command
+    blocked.header.stamp = fixture.get_clock().now().to_msg()
+    start = time.monotonic()
+    feedback.publish(blocked)
+    fixture.until(lambda: time.monotonic() > start + .36)
+    alternate = [(v,w) for t,v,w in fixture.raw_history if start+.12 < t < start+.36]
+    assert len(alternate) >= 2 and all(v > .18 and (
+        abs(v-blocked.twist.linear.x) > .035 or abs(w-blocked.twist.angular.z) > .12)
+        for v,w in alternate), (blocked.twist, alternate)
+    fixture.until(result.done, timeout=22.)
+    assert result.result().status == 4
+    print('PASS rejected walking command replaced by continuous checked samples, then goal reached',
+          flush=True)
+
+    # Turn back across the same clear floor. A veto of a fast pivot must
+    # leave a slower checked pivot or the opposite direction available.
+    goal.pose = fixture.goal_pose()
+    goal.pose.pose.position.x = goal.pose.pose.position.y = 0.
+    goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = 0., 1.
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    fixture.until(lambda: abs(fixture.raw_command.linear.x) < .01 and
+                  abs(fixture.raw_command.angular.z) > .90)
+    blocked.twist = fixture.raw_command
+    blocked.header.stamp = fixture.get_clock().now().to_msg()
+    start = time.monotonic()
+    feedback.publish(blocked)
+    fixture.until(lambda: time.monotonic() > start + .36)
+    turns = [(v,w) for t,v,w in fixture.raw_history if start+.12 < t < start+.36]
+    assert len(turns) >= 2 and any(abs(w) > .05 or abs(v) > .05 for v,w in turns)
+    assert all(abs(v) >= .01 or w * blocked.twist.angular.z <= 0. or
+               abs(w) < abs(blocked.twist.angular.z)-.12 for v,w in turns), turns
+    fixture.until(result.done, timeout=25.)
+    assert result.result().status == 4
+    print('PASS rejected fast pivot replaced; reverse-direction goal reached', flush=True)
+
+
+def check_rear_arrival(fixture):
+    fixture.floor_z = -.37
+    fixture.floor_points = np.array([[x,y] for x in np.arange(-4.,4.1,.3)
+                                    for y in np.arange(-3.,3.1,.3)])
+    fixture.wait_active('bt_navigator')
+    fixture.until(fixture.navigator.server_is_ready)
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    goal.pose.pose.position.x, goal.pose.pose.position.y = -1.8, 0.
+    goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = 0., 1.
+    samples = []
+    fixture.simulate_motion = True
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+
+    def capture():
+        samples.append((fixture.x, fixture.y, fixture.yaw, fixture.raw_command.linear.x))
+        return result.done()
+
+    fixture.until(capture, timeout=28.)
+    assert result.result().status == 4, (fixture.x, fixture.y, fixture.yaw)
+    assert math.hypot(fixture.x + 1.8, fixture.y) <= fixture.goal_tolerance
+    moving = [s for s in samples if s[3] > .1]
+    assert moving and abs(moving[0][2]) > 2.3, moving[:4]
+    deviation = max(abs(s[1]) for s in samples)
+    assert deviation < .20, deviation
+    approach = [v for x,y,_,v in samples if .13 < math.hypot(x+1.8,y) < .42]
+    assert approach and min(approach) > .18 and max(approach) > .30, (min(approach, default=0.),max(approach, default=0.))
+    print('PASS rear goal, pivot before walking, lateral excursion %.3f m, '
+          'approach speeds %.3f to %.3f m/s' % (deviation,min(approach),max(approach)),flush=True)
+
+
+def check_lattice_navigation(fixture):
+    original_goal=fixture.goal_pose
+    def forward_goal():
+        goal=original_goal()
+        goal.pose.orientation.z=0.;goal.pose.orientation.w=1.
+        return goal
+    fixture.goal_pose=forward_goal
+    check_dynamic_detour(fixture)
+    print('PASS lattice route followed by production local control through dynamic detour',flush=True)
 
 
 def check_dynamic_detour(fixture):
     fixture.floor_z = -.37
     fixture.floor_points = np.array([[x, y] for x in np.arange(-5, 5.1, .3)
                                     for y in np.arange(-5, 5.1, .3)])
-    assert max(abs(p.pose.position.y) for p in fixture.plan().poses) < .15
+    # Direct ComputePathToPose bypasses the position-only BT. Align the
+    # preflight heading with the straight approach just as LatestGoalPose
+    # does. The NavigateToPose request below keeps the original heading.
+    fixture.wait_active('planner_server')
+    approach = fixture.goal_pose()
+    approach.header.frame_id = 'odom_lio'
+    approach.pose.position.x -= fixture.map_shift
+    bearing = math.atan2(approach.pose.position.y, approach.pose.position.x)
+    approach.pose.orientation.z, approach.pose.orientation.w = math.sin(bearing/2), math.cos(bearing/2)
+    assert max(abs(p.pose.position.y) for p in fixture.plan(approach).poses) < .15
     fixture.simulate_motion = True
     goal = NavigateToPose.Goal()
     goal.pose = fixture.goal_pose()
@@ -443,6 +559,80 @@ def check_dynamic_detour(fixture):
           (stopped - appeared, replanned - appeared, resumed - appeared), flush=True)
 
 
+def check_near_goal_cluster(fixture):
+    """Replay the measured local cluster on an otherwise clear synthetic floor."""
+    fixture.floor_z = -.37
+    fixture.x, fixture.y = -1.182, .521
+    fixture.yaw = math.atan2(1.31-fixture.y, -2.07-fixture.x)
+    fixture.extra_points = np.array([
+        [-2.264,1.287,-.167], [-2.288,1.304,-.192], [-2.307,1.303,-.166],
+        [-2.336,1.251,-.173], [-2.336,1.249,-.179]])
+    fixture.wait_active('bt_navigator')
+    fixture.until(fixture.navigator.server_is_ready)
+    def marked():
+        m = fixture.costmap
+        if m is None:
+            return False
+        p = m.info.origin.position
+        x, y = np.floor((fixture.extra_points[0,:2]-[p.x,p.y])/m.info.resolution).astype(int)
+        return m.data[y*m.info.width+x] >= 99
+    fixture.until(marked)
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    goal.pose.pose.position.x, goal.pose.pose.position.y = -2.07, 1.31
+    fixture.simulate_motion = True
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    def monitor():
+        c, s = math.cos(fixture.yaw), math.sin(fixture.yaw)
+        relative = (fixture.extra_points[:,:2]-[fixture.x,fixture.y]) @ np.array([[c,-s],[s,c]])
+        assert not np.any((np.abs(relative[:,0]) <= fixture.half_length) &
+                          (np.abs(relative[:,1]) <= fixture.half_width)), relative
+        return result.done()
+    fixture.until(monitor, timeout=40.)
+    error = math.hypot(fixture.x+2.07, fixture.y-1.31)
+    print('Measured cluster, pose',fixture.x,fixture.y,'goal error',error,flush=True)
+    assert result.result().status == 4 and error <= fixture.goal_tolerance+1.e-6
+    print('PASS measured cluster near the requested goal, no body overlap',flush=True)
+
+
+def check_arrival_heading(fixture):
+    """A post past the goal clips the nose, but a side-on approach fits."""
+    fixture.floor_z = -.37
+    fixture.box_x, fixture.box_y, fixture.box_width = 1.52, .017, .06
+    fixture.wait_active('bt_navigator')
+    fixture.until(fixture.navigator.server_is_ready)
+    fixture.until(lambda: fixture.first_box_scan is not None and fixture.costmap is not None)
+    def marked():
+        m = fixture.costmap
+        x = int((fixture.box_x - m.info.origin.position.x) / m.info.resolution)
+        y = int((fixture.box_y - m.info.origin.position.y) / m.info.resolution)
+        return m.data[y*m.info.width+x] >= 99
+    fixture.until(marked)
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    target = goal.pose.pose.position
+    target.x = 1.20
+    assert fixture.box_x - target.x < fixture.half_length
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    fixture.until(lambda: any(p.poses for p in fixture.plans), timeout=10.)
+    end = next(p.poses[-1].pose for p in fixture.plans if p.poses)
+    assert math.hypot(end.position.x-target.x,end.position.y-target.y) < .0284
+    yaw = 2*math.atan2(end.orientation.z,end.orientation.w)
+    assert abs(math.sin(yaw)) > .5, yaw
+    print('PASS alternative collision-checked heading %.2f rad at unchanged XY' % yaw, flush=True)
+    fixture.simulate_motion = True
+    fixture.until(result.done, timeout=35.)
+    assert result.result().status == 4, (result.result(),fixture.x,fixture.y,fixture.yaw)
+    assert math.hypot(fixture.x-target.x,fixture.y-target.y) <= fixture.goal_tolerance+1.e-6
+    print('PASS original goal reached with post still present', flush=True)
+
+
 def check_occupied_goal(fixture):
     fixture.floor_z = -.37
     fixture.box_x, fixture.box_y, fixture.box_width = 1.20, .017, .45
@@ -467,37 +657,71 @@ def check_occupied_goal(fixture):
     fixture.direct_scan_enabled = True
     fixture.until(lambda: target_cost() >= 99, timeout=2.)
     print('PASS scan-only inflation expires on a stalled scan and returns on a fresh hit', flush=True)
+    client = fixture.create_client(GetParameters, '/planner_server/get_parameters')
+    fixture.until(client.service_is_ready)
+    plugin = client.call_async(GetParameters.Request(names=['GridBased.plugin']))
+    fixture.until(plugin.done)
+    lattice = plugin.result().values[0].string_value == 'nav2_smac_planner/SmacPlannerLattice'
+    fixture.destroy_client(client)
     sent = fixture.navigator.send_goal_async(goal)
     fixture.until(sent.done)
     assert sent.result().accepted
     result = sent.result().get_result_async()
-    fixture.until(lambda: any(p.poses for p in fixture.plans), timeout=2.)
-    waiting = fixture.plans[-1].poses[-1].pose.position
-    assert abs(waiting.y - target.y) > .60
-    assert abs(math.hypot(waiting.x - target.x, waiting.y - target.y) - .72) < .01
+    if lattice:
+        # The SE(2) planner has no staging plugin. Hold longer than the
+        # original ten retries and verify *all* motion samples while blocked.
+        begin = time.monotonic()
+        def waiting():
+            assert not result.done(), 'Occupied exact goal ended navigation'
+            assert not any(p.poses for p in fixture.plans), 'Unexpected substitute path'
+            return time.monotonic() - begin >= 12.
+        fixture.until(waiting, timeout=13.)
+        samples = [(x,w) for t,x,w in fixture.safe_history if t >= begin]
+        assert samples and all(x == 0. and w == 0. for x,w in samples)
+        print('PASS occupied lattice goal remains pending at rest for 12 s', flush=True)
+    else:
+        fixture.until(lambda: any(p.poses for p in fixture.plans), timeout=2.)
+        waiting = fixture.plans[-1].poses[-1].pose.position
+        assert abs(waiting.y - target.y) > .60
+        assert abs(math.hypot(waiting.x - target.x, waiting.y - target.y) - .72) < .01
 
-    # Advance odometry to the waiting pose and let FollowPath finish there.
-    # The NavigateToPose action must remain active for the exact original goal.
-    fixture.x, fixture.y = waiting.x, waiting.y
-    held_until = time.monotonic() + 1.0
-    fixture.until(lambda: time.monotonic() >= held_until)
-    assert not result.done(), 'Waiting pose incorrectly completed navigation'
-    assert fixture.safe.linear.x == 0. and fixture.safe.angular.z == 0.
+        # Advance odometry to the waiting pose and let FollowPath finish there.
+        # The NavigateToPose action must remain active for the exact original goal.
+        fixture.x, fixture.y = waiting.x, waiting.y
+        held_until = time.monotonic() + 1.0
+        fixture.until(lambda: time.monotonic() >= held_until)
+        assert not result.done(), 'Waiting pose incorrectly completed navigation'
+        assert fixture.safe.linear.x == 0. and fixture.safe.angular.z == 0.
     first = len(fixture.plans)
     fixture.box_x = None
+    # /plan is the lattice cell-centre path. ConnectLatticeGoal appends
+    # the exact XY inside the behavior tree, after publication of /plan.
+    endpoint_limit = math.sqrt(2.)*.04/2.+1.e-4 if lattice else 1.e-4
+    # Even if a detour was computed during clearance, the controller
+    # should get the newly available direct path to the original click.
     fixture.until(lambda: any(p.poses and math.hypot(
-        p.poses[-1].pose.position.x - target.x, p.poses[-1].pose.position.y - target.y) < 1.e-4
-        for p in fixture.plans[first:]), timeout=2.)
+        p.poses[-1].pose.position.x - target.x, p.poses[-1].pose.position.y - target.y) < endpoint_limit
+        for p in fixture.plans[first:]), timeout=2.8)
     fixture.until(lambda: 0 <= target_cost() < 99, timeout=1.)
-    fixture.x, fixture.y = target.x, target.y
-    fixture.until(result.done, timeout=3.)
+    if lattice:
+        fixture.simulate_motion = True
+        def direct_arrival():
+            assert abs(fixture.yaw) < math.pi / 2, 'Unnecessary turn after clearance'
+            return result.done()
+        fixture.until(direct_arrival, timeout=12.)
+        assert math.hypot(fixture.x-target.x, fixture.y-target.y) <= fixture.goal_tolerance+1.e-6
+    else:
+        fixture.x, fixture.y = target.x, target.y
+        fixture.until(result.done, timeout=3.)
     assert result.result().status == 4
-    print('PASS occupied exact goal stages at the side, waits, then completes the original goal',
+    print('PASS cleared goal completes the original action within the requested tolerance',
           flush=True)
 
 
 def check_stable_arrival(fixture):
     fixture.floor_z = -.37
+    tracking = []
+    fixture.create_subscription(NavPath, '/navigation/tracking_path', tracking.append, 5)
     fixture.wait_active('bt_navigator')
     fixture.until(fixture.navigator.server_is_ready)
 
@@ -529,6 +753,42 @@ def check_stable_arrival(fixture):
     fixture.until(lambda: fixture.safe.linear.x == 0. and fixture.safe.angular.z == 0.)
     print('PASS nearby arrival stays still inside tolerance and walks to an off-axis goal without pivots',
           flush=True)
+    fixture.until(lambda: len(tracking) > 0)
+    fixture.until(lambda: abs(fixture.safe.linear.x) < .001)
+    start_x, start_y = fixture.x, fixture.y
+    before = len(tracking)
+    result = navigate(start_x-.34, start_y+.04)
+    fixture.until(result.done, timeout=15.)
+    assert result.result().status == 4, (fixture.x, fixture.y)
+    assert math.hypot(fixture.x-start_x+.34, fixture.y-start_y-.04) <= fixture.goal_tolerance
+    lengths = []
+    for path in tracking[before:]:
+        positions = np.array([[p.pose.position.x,p.pose.position.y] for p in path.poses])
+        if len(positions):
+            lengths.append(np.linalg.norm(np.diff(positions,axis=0),axis=1).sum())
+    assert lengths and .25 < max(lengths) < .40, lengths
+    print('PASS near rear click, longest tracked route %.3f m' % max(lengths),flush=True)
+    # A near, physically occupied click must not use the short branch.
+    fixture.until(lambda: abs(fixture.safe.linear.x) < .001)
+    fixture.box_x, fixture.box_y, fixture.box_width = fixture.x-.65, fixture.y, .40
+    def marked():
+        m = fixture.costmap
+        if m is None:
+            return False
+        x = int((fixture.box_x - m.info.origin.position.x) / m.info.resolution)
+        y = int((fixture.box_y - m.info.origin.position.y) / m.info.resolution)
+        return m.data[y*m.info.width+x] >= 99
+    fixture.until(marked)
+    before = len(tracking)
+    result = navigate(fixture.box_x,fixture.box_y)
+    start = time.monotonic()
+    fixture.until(lambda: time.monotonic()-start > 2., timeout=3.)
+    assert not result.done() and len(tracking) == before
+    assert all(v==0. and w==0. for t,v,w in fixture.safe_history if t>=start)
+    fixture.box_x = None
+    fixture.until(result.done, timeout=15.)
+    assert result.result().status == 4
+    print('PASS blocked short click holds without publishing an invalid route and resumes',flush=True)
 
 
 def main():
@@ -543,7 +803,8 @@ def main():
     processes = []
     fixture = None
     occupied_goal = '--occupied-goal' in sys.argv
-    direct_checks = {'--occupied-goal': check_occupied_goal, '--dynamic-detour': check_dynamic_detour,
+    direct_checks = {'--near-goal-cluster': check_near_goal_cluster, '--arrival-heading': check_arrival_heading, '--rejected-gait':check_rejected_gait, '--rear-arrival':check_rear_arrival, '--lattice':check_lattice_navigation,
+                     '--occupied-goal': check_occupied_goal, '--dynamic-detour': check_dynamic_detour,
                      '--stable-arrival': check_stable_arrival}
     direct_check = next((check for flag, check in direct_checks.items() if flag in sys.argv), None)
     try:
@@ -577,7 +838,9 @@ def main():
                        'go2_lio_navigation/scripts/scan_safety_gate.py')
         processes.append(subprocess.Popen([
             '/usr/bin/python3', str(gate_script),
-            '--ros-args', '-p', 'memory_required:=false', '--log-level', 'warn']))
+            '--ros-args', '-p', 'memory_required:='+str(
+                '--near-goal-cluster' in sys.argv and '--current-scan-layer' in sys.argv).lower(),
+            '--log-level', 'warn']))
         rclpy.init()
         fixture = Fixture(direct_sensors=direct_check is not None, remember_obstacles=not occupied_goal)
         fixture.lifecycle(Transition.TRANSITION_CONFIGURE)
@@ -641,11 +904,12 @@ def main():
         fixture.until(lambda: abs(fixture.safe.angular.z) > 1.35)
         print('PASS clear scene permits the increased 1.40 rad/s checked turn',flush=True)
         fixture.box_width = 0.80
-        fixture.box_x = 0.72
-        # The approaching person's nearest spread point enters the caution
-        # band. Preserve its slower turn, rather than demanding full yaw speed.
+        fixture.box_x = 0.55
+        # With the stable version's 20 cm full-turn margin, the old 0.72 m
+        # fixture is outside the caution band. Put the measured wall inside
+        # that band to continue testing a slower, collision-checked turn.
         fixture.until(lambda: 0.8 < abs(fixture.safe.angular.z) < 1.1)
-        print('PASS person at 0.72 m permits a cautious turn outside the expanded gait sweep',
+        print('PASS person at 0.55 m permits a cautious turn outside the expanded gait sweep',
               flush=True)
         fixture.box_x = fixture.padded_length+.01
         fixture.until(lambda: fixture.safe.angular.z == 0.0)
@@ -738,7 +1002,7 @@ def main():
         print('PASS missing/stale footprint also blocks unchecked movement', flush=True)
         fixture.command_enabled = False
         fixture.enabled = True
-        start_navigation(fixture, processes)
+        start_navigation(fixture, processes, use_composition='--standalone' not in sys.argv)
         direct = fixture.plan()
         assert max(abs(p.pose.position.y) for p in direct.poses) < 0.2
         same_cell = fixture.goal_pose()
@@ -813,20 +1077,23 @@ def main():
         fixture.until(fixture.navigator.server_is_ready)
         goal = NavigateToPose.Goal()
         goal.pose = fixture.goal_pose()
+        start_count = len(fixture.plans)
         sent = fixture.navigator.send_goal_async(goal)
         fixture.until(sent.done)
         assert sent.result().accepted
-        start_count = len(fixture.plans)
-        fixture.until(lambda: len(fixture.plans) >= start_count + 4, timeout=8)
-        shifted_count = len(fixture.plans)
+        fixture.until(lambda: len(fixture.plans) > start_count, timeout=8)
+        ready = time.monotonic()+3.4  # Cross the former unconditional expiry.
+        fixture.until(lambda: time.monotonic() >= ready)
         fixture.map_shift = 2.0
-        fixture.until(lambda: len(fixture.plans) >= shifted_count+3, timeout=8)
-        assert all(abs(p.poses[-1].pose.position.x-3.031)<1.e-6 for p in fixture.plans[shifted_count:] if p.poses)
+        ready = time.monotonic()+1.5
+        fixture.until(lambda: time.monotonic() >= ready)
+        assert 1 <= len(fixture.plans)-start_count <= 5
+        assert all(abs(p.poses[-1].pose.position.x-3.031)<1.e-6 for p in fixture.plans[start_count:] if p.poses)
         print('PASS active navigation goal stays fixed through a 2 m map correction',flush=True)
         fixture.map_shift = 0.0
         cancelled = sent.result().cancel_goal_async()
         fixture.until(cancelled.done)
-        print('PASS NavigateToPose publishes repeated global plans while the goal is unchanged',
+        print('PASS NavigateToPose reuses the anchored route within the five-plan budget',
               flush=True)
         fixture.floor_points = np.array([[x, y] for x in np.arange(-5, 5.1, 0.12)
                                         for y in np.arange(-5, 5.1, 0.12)])
@@ -862,15 +1129,22 @@ def main():
 
     finally:
         if fixture is not None:
-            fixture.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+            # Keep fresh sensor/TF input during action cancellation and Nav2
+            # lifecycle shutdown; signal the launch parent only once.
+            for service_type, name, request in (
+                (CancelGoal, '/navigate_to_pose/_action/cancel_goal', CancelGoal.Request()),
+                (ManageLifecycleNodes, '/lifecycle_manager_navigation/manage_nodes',
+                 ManageLifecycleNodes.Request(command=3)),
+            ):
+                client = fixture.create_client(service_type, name)
+                if client.wait_for_service(timeout_sec=.5):
+                    future = client.call_async(request)
+                    try: fixture.until(future.done, timeout=8.)
+                    except AssertionError: pass
+                fixture.destroy_client(client)
         for process in reversed(processes):
             if process.poll() is None:
-                if process.args[0] == 'ros2':
-                    os.killpg(process.pid, signal.SIGINT)
-                else:
-                    process.send_signal(signal.SIGINT)
+                process.send_signal(signal.SIGINT)
         for process in processes:
             try:
                 process.wait(timeout=8)
@@ -892,6 +1166,11 @@ def main():
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+        if fixture is not None:
+            fixture.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':

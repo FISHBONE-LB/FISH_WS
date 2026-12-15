@@ -310,11 +310,13 @@ def main():
         report['gate_pid'] = gate.pid
         sensor_x = parameters('scan_safety_gate', ['raw_sensor_x'])[0].double_value
         lidar_source = parameters('scan_safety_gate', ['lidar_source'])[0].string_value
+        use_memory = parameters('scan_safety_gate', ['memory_required'])[0].bool_value
         started = time.monotonic()
         nav = start(['/usr/bin/python3', '/opt/ros/humble/bin/ros2', 'launch', 'go2_navigation',
                      'go2_nav2.launch.py', 'mapping_mode:=true', 'lio_mode:=true',
                      'terrain_mode:=indoor', 'controller_mode:=dwb', 'use_composition:=true',
-                     f'sensor_x:={sensor_x}', f'lidar_source:={lidar_source}', 'log_level:=warn'], 'nav2')
+                     f'sensor_x:={sensor_x}', f'lidar_source:={lidar_source}',
+                     f'use_obstacle_memory:={str(use_memory).lower()}', 'log_level:=warn'], 'nav2')
         report['nav2_launch_pid'] = nav.pid
         write()
         deadline = time.monotonic()+45

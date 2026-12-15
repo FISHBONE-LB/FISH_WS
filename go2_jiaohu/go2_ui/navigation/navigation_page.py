@@ -11,6 +11,7 @@ from PyQt5.QtCore import QPointF, QProcess, QProcessEnvironment, QRectF, Qt, QTi
 from PyQt5.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QGridLayout,
     QHBoxLayout,
@@ -238,8 +239,11 @@ class MapCanvas(QWidget):
 
 
 class NavigationPage(QWidget):
-    def __init__(self, parent=None, camera_preview=None):
+    alert_changed = pyqtSignal(str)
+
+    def __init__(self, parent=None, camera_preview=None, *, map_only=False):
         super().__init__(parent)
+        self.map_only = map_only
         self.setStyleSheet("background: transparent;")
         self._camera_preview = camera_preview
         self._camera_timer = QTimer(self)
@@ -262,10 +266,12 @@ class NavigationPage(QWidget):
         self._autostart_attempted = False
         self._stop_requested = False
         self._startup_error = ''
+        self._alert = ''
         self._navigation_state = 'waiting'
         self._last_navigation_message = '等待 ROS 2'
         self._launch_output_tail = []
         self._control_pending = ''
+        self._restart_after_close = False
         self._goal_submitting = False
         self._goal_active = False
         self._saving_map = False
@@ -291,17 +297,20 @@ class NavigationPage(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(15)
 
-        map_frame = NeonFrame("雷达导航")
-        map_frame.title_label.setAlignment(Qt.AlignCenter)
-        map_frame.title_label.setStyleSheet(
-            "background: transparent; border: none; font-size: 20px;"
-        )
         self.rviz_view = RvizView()
         self.rviz_view.log_message.connect(self._append_log)
-        self.rviz_view.expand_requested.connect(self._toggle_map_expanded)
         self.rviz_view.view_changed.connect(self._sync_camera_preview)
-        map_frame.layout.addWidget(self.rviz_view, 1)
-        root.addWidget(map_frame, 1)
+        if self.map_only:
+            root.addWidget(self.rviz_view, 1)
+        else:
+            map_frame = NeonFrame("雷达导航")
+            map_frame.title_label.setAlignment(Qt.AlignCenter)
+            map_frame.title_label.setStyleSheet(
+                "background: transparent; border: none; font-size: 20px;"
+            )
+            self.rviz_view.expand_requested.connect(self._toggle_map_expanded)
+            map_frame.layout.addWidget(self.rviz_view, 1)
+            root.addWidget(map_frame, 1)
 
         side = QWidget()
         side.setStyleSheet("background: transparent;")
@@ -421,6 +430,7 @@ class NavigationPage(QWidget):
             "font-size:20px; font-weight:bold;}"
             "QPushButton:hover {background:#8A1830;}"
         )
+        stop.clicked.connect(self.cancel_restart)
         stop.clicked.connect(lambda: self.worker.enqueue("emergency_stop"))
         self.emergency_stop_button = stop
 
@@ -437,14 +447,33 @@ class NavigationPage(QWidget):
         side_scroll.setFrameShape(QScrollArea.NoFrame)
         side_scroll.setWidget(side)
         self.side_column = QWidget()
-        self.side_column.setFixedWidth(330)
         column_layout = QVBoxLayout(self.side_column)
         column_layout.setContentsMargins(0, 0, 0, 0)
         column_layout.setSpacing(8)
         column_layout.addWidget(side_scroll, 1)
         column_layout.addWidget(stop)
-        self._map_expanded = False
-        root.addWidget(self.side_column)
+        self._map_expanded = self.map_only
+        if self.map_only:
+            # A separate, non-modal window stays above the native RViz host
+            # without taking any space from the map or blocking emergency stop.
+            self.controls_dialog = QDialog(self)
+            self.controls_dialog.setWindowTitle("自主导航 · 导航控制")
+            self.controls_dialog.setStyleSheet("QDialog {background:#0a101b;}")
+            controls = QVBoxLayout(self.controls_dialog)
+            controls.addWidget(self.side_column)
+            # Editing coordinates must not make Return trigger a navigation action.
+            for button in self.side_column.findChildren(QPushButton):
+                button.setAutoDefault(False)
+            self.controls_dialog.resize(420, 540)
+            self.restart_button = QPushButton("重启导航", self)
+            self.restart_button.clicked.connect(self._restart_navigation)
+            self.stop_navigation_button = QPushButton("停止导航", self)
+            self.stop_navigation_button.clicked.connect(self._stop_navigation)
+            self.stop_navigation_button.setToolTip("取消目标并关闭本机导航、定位和底盘控制")
+            self.mode_combo.currentIndexChanged.connect(self._sync_controls)
+        else:
+            self.side_column.setFixedWidth(330)
+            root.addWidget(self.side_column)
         self._sync_controls()
 
     def _toggle_map_expanded(self) -> None:
@@ -484,7 +513,7 @@ class NavigationPage(QWidget):
                 self.camera_picture.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     def resizeEvent(self, event) -> None:
-        if hasattr(self, 'side_column'):
+        if hasattr(self, 'side_column') and not self.map_only:
             self.side_column.setFixedWidth(max(280, min(340, int(self.width() * .25))))
         super().resizeEvent(event)
 
@@ -671,6 +700,17 @@ class NavigationPage(QWidget):
             (ready or self._capabilities.get('can_control', False) or
              self._stop_requested or self._navigation_state == 'fault' or
              self._launch_process.state() != QProcess.NotRunning))
+        if self.map_only:
+            local = self.mode_combo.currentIndex() == 0
+            self.restart_button.setEnabled(local and not pending and not self._shutting_down)
+            self.restart_button.setText("正在重启…" if self._restart_after_close else "重启导航")
+            self.restart_button.setToolTip("关闭本机导航后重新启动，不恢复旧目标" if local else
+                                           "仅连接模式不启动本机导航，可在导航控制中切换运行模式")
+            self.stop_navigation_button.setEnabled(self._restart_after_close or
+                (not pending and not self._navigation_closed and not self._shutting_down))
+            self.stop_navigation_button.setText("正在停止…" if self._control_pending == 'close'
+                                                and not self._restart_after_close else "停止导航")
+            self.mode_combo.setEnabled(not pending)
         goal_active = self._goal_active or self._goal_submitting
         self.send_goal_button.setEnabled(ready and not warning and not pending and not goal_active)
         self.send_goal_button.setToolTip('请先启用导航并等待地图、有效位姿就绪' if not ready else
@@ -683,6 +723,39 @@ class NavigationPage(QWidget):
         self.save_map_button.setText('正在保存…' if self._saving_map else '保存当前环境地图')
         self.save_map_button.setToolTip('正在等待保存结果' if self._saving_map else
             '保存当前地图' if self._capabilities.get('can_save') else '等待地图与 /mapping/save 保存服务就绪')
+
+    def _restart_navigation(self):
+        if not self._active or self._shutting_down or self._control_pending or self.mode_combo.currentIndex():
+            return
+        if self._navigation_closed:
+            self._start_stack()
+            return
+        self._restart_after_close = True
+        self._close_navigation()
+
+    def cancel_restart(self):
+        if not self._restart_after_close:
+            return
+        self._restart_after_close = False
+        if self._control_pending == 'restart':
+            self._control_pending = ''
+        self._sync_controls()
+
+    def _stop_navigation(self):
+        if self._restart_after_close:
+            # The stop helper is already running. Just cancel the second half.
+            self.cancel_restart()
+        elif not self._navigation_closed:
+            self._close_navigation()
+
+    def _resume_restart(self):
+        if self._control_pending != 'restart' or not self._restart_after_close:
+            return
+        if self._launch_process.state() != QProcess.NotRunning:
+            return  # Its finished signal will call us again.
+        self.cancel_restart()
+        if self._active and not self._shutting_down:
+            self._start_stack()
 
     def _close_navigation(self):
         if self._control_pending:
@@ -711,7 +784,8 @@ class NavigationPage(QWidget):
     def _finish_close(self, success, message):
         if self._control_pending != 'close':
             return
-        self._control_pending = ''
+        self._restart_after_close = self._restart_after_close and success and self._active and not self._shutting_down
+        self._control_pending = 'restart' if self._restart_after_close else ''
         self._navigation_closed = success
         self._close_failed = not success
         self._navigation_state = 'closed' if success else 'error'
@@ -723,10 +797,16 @@ class NavigationPage(QWidget):
             self.worker.stop()
             self.rviz_view.shutdown()
             self._terrain_display_process.terminate()
+            if self.map_only:
+                self.rviz_view.message.setText("导航已停止")
+                self.rviz_view.message.show()
+                self.rviz_view.retry.hide()
         self._sync_camera_preview()
         self._set_status(self._navigation_state, message)
         self._append_log(message)
         self._sync_controls()
+        if self._restart_after_close:
+            QTimer.singleShot(0, self._resume_restart)
 
     def _request_control(self, operation):
         self._control_pending = operation
@@ -800,6 +880,9 @@ class NavigationPage(QWidget):
         self._append_log(f"ROS 2 导航进程已退出，代码 {code}")
         if self._shutting_down:
             return
+        if self._control_pending == 'restart':
+            QTimer.singleShot(0, self._resume_restart)
+            return
         if self._control_pending == 'close' or self._navigation_closed:
             self._sync_controls()
             return
@@ -852,6 +935,10 @@ class NavigationPage(QWidget):
         self._append_log(("完成: " if success else "失败: ") + message)
 
     def _set_status(self, state: str, message: str) -> None:
+        alert = message if state in ('error', 'fault', 'offline') else ''
+        if alert != self._alert:
+            self._alert = alert
+            self.alert_changed.emit(alert)
         colors = {
             "ready": ("#00FF88", "rgba(0, 255, 136, 25)"),
             "waiting": ("#FFB020", "rgba(255, 176, 32, 22)"),
@@ -876,6 +963,7 @@ class NavigationPage(QWidget):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self.cancel_restart()
         self._camera_timer.stop()
         if self._close_process.state() != QProcess.NotRunning:
             # Let the already requested shutdown finish even when the window closes.
@@ -905,6 +993,9 @@ class NavigationPage(QWidget):
 
     def deactivate(self) -> None:
         """Hide the display without cancelling or stopping external navigation."""
+        if self.map_only:
+            self.controls_dialog.hide()
+            self.cancel_restart()
         self._active = False
         self._sync_camera_preview()
         self._autostart_timer.stop()

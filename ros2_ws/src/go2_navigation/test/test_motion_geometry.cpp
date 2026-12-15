@@ -46,13 +46,13 @@ TEST(MotionGeometry, CloseWallsPreserveAStableStraightGaitAndBoundYawBeforeScali
 {
   const auto limits = go2_navigation::clearance_limits(walls(0.70), 0.45, 0.27);
   EXPECT_GE(limits.linear, 0.22);
-  EXPECT_DOUBLE_EQ(limits.linear, 0.26);
-  EXPECT_DOUBLE_EQ(limits.angular, 0.65);
+  EXPECT_DOUBLE_EQ(limits.linear, 0.40);
+  EXPECT_DOUBLE_EQ(limits.angular, 0.70);
   // The previously accepted command would fall below gait after yaw scaling.
   EXPECT_LT(0.26 * limits.angular / 1.0, 0.22);
   const auto open = go2_navigation::clearance_limits({}, 0.45, 0.27);
-  EXPECT_DOUBLE_EQ(open.linear, 0.80);
-  EXPECT_DOUBLE_EQ(open.angular, 1.4);
+  EXPECT_DOUBLE_EQ(open.linear, 0.90);
+  EXPECT_DOUBLE_EQ(open.angular, 1.55);
   const auto moderate = go2_navigation::clearance_limits({{0.2, 0.47}}, 0.45, 0.27);
   EXPECT_GT(moderate.linear, .40);
   const auto turn = go2_navigation::clearance_limits({{0.62, 0.}}, .45, .27, true);
@@ -72,9 +72,9 @@ TEST(MotionGeometry, CruisePreferenceOnlyPenalizesUnnecessarilySlowOpenSpaceCand
 TEST(MotionGeometry, PassedObstacleDoesNotCapForwardDepartureButPivotStillUsesWholeBody)
 {
   const std::vector<ObstaclePoint> passed{{-.20,.20}};
-  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits(passed,.38,.175).linear,.80);
-  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits(passed,.38,.175,true).angular,.65);
-  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits({{.20,.20}},.38,.175).linear,.26);
+  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits(passed,.38,.175).linear,.90);
+  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits(passed,.38,.175,true).angular,.70);
+  EXPECT_DOUBLE_EQ(go2_navigation::clearance_limits({{.20,.20}},.38,.175).linear,.40);
 }
 
 TEST(MotionGeometry, WalkingReplansDoNotForceAlignmentButStoppedAndNarrowPassesStillAlign)
@@ -255,4 +255,116 @@ TEST(MotionGeometry, PureTurnCommitmentReleasesOnGoalChangeOrWalking)
   EXPECT_TRUE(turn.permits(0.,0.,-.56,10.01,true));
   turn.record(0.,0.,.56,10.,2.);turn.record(.22,0.,0.,10.01,2.);
   EXPECT_TRUE(turn.permits(0.,0.,-.56,10.02,true));
+}
+
+TEST(MotionGeometry, WallQuantizationDoesNotInduceAlternatingSteering)
+{
+  for (double offset : {-.014, 0., .014}) {
+    for (double heading : {-.024, 0., .024}) {
+      go2_navigation::Corridor corridor{true, heading, .25+offset, -.25+offset, 0., 1.6};
+      EXPECT_DOUBLE_EQ(go2_navigation::corridor_center_yaw(corridor,.26,.60),0.);
+    }
+  }
+  go2_navigation::Corridor displaced{true, .08, .29, -.21, 0., 1.6};
+  EXPECT_GT(go2_navigation::corridor_center_yaw(displaced,.26,.60),.02);
+}
+
+TEST(MotionGeometry, WalkingContinuityBoundsAccelerationAndYawWithoutHoldingStops)
+{
+  const auto command=go2_navigation::continuous_walking_command(.8,-.4,.4,.3,.05);
+  EXPECT_NEAR(command.linear,.4425,1.e-9);
+  EXPECT_NEAR(command.angular,.26,1.e-9);
+  const auto stop=go2_navigation::continuous_walking_command(0.,0.,.4,.3,.05);
+  EXPECT_DOUBLE_EQ(stop.linear,0.);EXPECT_DOUBLE_EQ(stop.angular,0.);
+  const auto pivot=go2_navigation::continuous_walking_command(0.,-.7,.4,.3,.05);
+  EXPECT_DOUBLE_EQ(pivot.angular,-.7);
+  const auto stale=go2_navigation::continuous_walking_command(.8,-.4,.4,.3,.20);
+  EXPECT_DOUBLE_EQ(stale.linear,.8);EXPECT_DOUBLE_EQ(stale.angular,-.4);
+}
+
+TEST(MotionGeometry, ReverseNeedsFiniteRearCoverageBeyondTheWholeRetreat)
+{
+  std::vector<ObstaclePoint> rear;
+  for (double angle=-.7;angle<=.7;angle+=.02) {
+    rear.push_back({-2.,2.*std::tan(angle)});
+  }
+  EXPECT_TRUE(go2_navigation::reverse_space_observed(rear,.38,.175,.8));
+  EXPECT_FALSE(go2_navigation::reverse_space_observed({},.38,.175,.15));
+  EXPECT_FALSE(go2_navigation::reverse_space_observed({{-2.,0.}},.38,.175,.15));
+  auto missing=rear;
+  missing.erase(std::remove_if(missing.begin(),missing.end(),[](const auto & p){
+      return std::abs(std::atan2(p.y,-p.x))<.15;
+    }),missing.end());
+  EXPECT_FALSE(go2_navigation::reverse_space_observed(missing,.38,.175,.15));
+  for (auto & p:rear) {p.x*=.3;p.y*=.3;}
+  EXPECT_TRUE(go2_navigation::reverse_space_observed(rear,.38,.175,.15));
+  EXPECT_FALSE(go2_navigation::reverse_space_observed(rear,.38,.175,.8));
+}
+
+TEST(MotionGeometry, SoftCautionPreservesCloseLimitsAndExtendsOpenCruise)
+{
+  const double gaps[]{.05,.10,.15,.20,.25,.30,.35,.50,.55};
+  const double speeds[]{.40,.40,.48,.56,.64,.72,.80,.875,.90};
+  for (std::size_t i=0;i<std::size(gaps);++i) {
+    const auto limit=go2_navigation::clearance_limits({{.20,.175+gaps[i]}},.38,.175);
+    EXPECT_NEAR(limit.linear,speeds[i],1.e-9);
+    EXPECT_GE(limit.angular,.70);EXPECT_LE(limit.angular,1.55);
+  }
+  for (const double gap : {.20, .30, .40}) {
+    const auto limit = go2_navigation::clearance_limits(
+      {{std::hypot(.38, .175) + gap, 0.}}, .38, .175, true);
+    EXPECT_NEAR(limit.angular, 1.4 + .75 * (gap - .20), 1.e-9);
+  }
+}
+
+TEST(MotionGeometry, CautionPreviewsEntryAndSlewsOnlyWhileFeedbackIsFresh)
+{
+  using namespace go2_navigation;
+  const std::vector<ObstaclePoint> ahead{{1.,.25},{1.,-.25}};
+  EXPECT_DOUBLE_EQ(clearance_limits(ahead,.38,.175).linear,.9);
+  const auto preview=anticipated_clearance_limits(ahead,.38,.175,.8,0.,0.);
+  EXPECT_LT(preview.linear,.55);EXPECT_GE(preview.linear,.4);
+  EXPECT_DOUBLE_EQ(anticipated_clearance_limits({{-.2,.25}},.38,.175,.8,0.,0.).linear,.9);
+  SmoothCautionLimits caution;
+  EXPECT_DOUBLE_EQ(caution.update({.8,1.4},1.,.8,1.4).linear,.8);
+  auto value=caution.update({.4,.7},1.05,.8,1.4);
+  EXPECT_NEAR(value.linear,.77,1.e-9);EXPECT_NEAR(value.angular,1.34,1.e-9);
+  for (int i=2;i<=20;++i) {
+    const auto next=caution.update({.4,.7},1.+i*.05,value.linear,value.angular);
+    EXPECT_GE(next.linear,value.linear-.0300001);EXPECT_GE(next.linear,.4);
+    EXPECT_LE(next.linear,value.linear);value=next;
+  }
+  EXPECT_DOUBLE_EQ(value.linear,.4);
+  EXPECT_NEAR(caution.update({.8,1.4},2.05,.4,.7).linear,.4225,1.e-9);
+  EXPECT_DOUBLE_EQ(caution.update({.4,.7},3.,.8,1.4).linear,.4);
+  EXPECT_DOUBLE_EQ(caution.update({.4,.7},3.05,0.,0.).linear,.4);
+  EXPECT_DOUBLE_EQ(caution.update({.4,.7},3.1,.8,1.4,false).linear,.4);
+}
+
+TEST(MotionGeometry, ShortArcRampsOnlyEstablishedForwardMotionAndNeverCarriesWrongYaw)
+{
+  using go2_navigation::short_arc_preference;
+  const auto ramp = short_arc_preference(.50, .6, .32, .2, .05, .22);
+  EXPECT_NEAR(ramp.linear, .3625, 1.e-6);
+  EXPECT_NEAR(ramp.angular, .6 * .3625 / .50 - .06, 1.e-6);
+  const auto slower = short_arc_preference(.24, -.1, .50, .4, .05, .22);
+  EXPECT_DOUBLE_EQ(slower.linear, .24);
+  EXPECT_NEAR(slower.angular, -.04, 1.e-6);
+  EXPECT_DOUBLE_EQ(short_arc_preference(.4, 0., .4, .6, .05, .22).angular, 0.);
+  EXPECT_DOUBLE_EQ(short_arc_preference(0., 0., .4, .6, .05, .22).linear, 0.);
+  EXPECT_DOUBLE_EQ(short_arc_preference(.5, .6, .32, .2, .25, .22).linear, .5);
+  EXPECT_DOUBLE_EQ(short_arc_preference(.5, .6, -.32, .2, .05, .22).angular, .6);
+}
+
+TEST(MotionGeometry, TrackingEasesCruiseAndDoesNotDelayPivotsOrStops)
+{
+  using go2_navigation::tracking_preference;
+  auto step = tracking_preference(.8, .06, .4, 0., .05, .22);
+  EXPECT_NEAR(step.linear, .43, 1.e-6);
+  EXPECT_LT(std::abs(step.angular), .02);
+  auto bend = tracking_preference(.4, -.50, .4, .30, .05, .22);
+  EXPECT_LE(bend.angular, -.40);
+  EXPECT_DOUBLE_EQ(tracking_preference(0., .70, .4, .3, .05, .22).angular, .70);
+  EXPECT_DOUBLE_EQ(tracking_preference(0., 0., .4, .3, .05, .22).linear, 0.);
+  EXPECT_DOUBLE_EQ(tracking_preference(.8, .2, .4, .3, .30, .22).linear, .8);
 }

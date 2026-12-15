@@ -14,6 +14,41 @@ spec.loader.exec_module(grid)
 
 
 class EnvironmentGridTests(unittest.TestCase):
+    def test_ten_cm_policy_requires_confirmed_floor_and_keeps_taller_geometry(self):
+        x,y=np.meshgrid(np.arange(-.5,.51,.05),np.arange(-.5,.51,.05))
+        floor=np.column_stack((x.ravel(),y.ravel(),np.zeros(x.size)))
+        extra=np.array([[.01,.01,.09],[.02,.02,.10],[.03,.03,.12],[3.,0.,.08]])
+        points=np.vstack((floor,extra));before=points.copy()
+        mask=np.r_[np.ones(len(floor),bool),np.zeros(len(extra),bool)]
+        result,height=grid.anchored_reference_ground(points,mask,.05,.10)
+        self.assertAlmostEqual(result[-4,2],0.)
+        np.testing.assert_allclose(result[-3:],extra[-3:])
+        np.testing.assert_allclose(height[-3:-1],[.10,.12])
+        self.assertTrue(np.isnan(height[-1]))
+        np.testing.assert_array_equal(points,before)
+
+    def test_subthreshold_echo_requires_measured_floor_in_the_same_scan(self):
+        points = np.array([[x,y,0.] for x in [-.06,.06] for y in [-.06,.06]] +
+                          [[0.,0.,.08],[.01,.01,.10],[.02,.02,.115],[1.,0.,.08]])
+        floor = points[:,2] == 0.
+        def discard():
+            return grid.reference_floor_echoes(points, points[:,2], floor)
+        np.testing.assert_array_equal(np.flatnonzero(discard()), [4])
+        self.assertFalse(grid.reference_floor_echoes(points, None, None).any())
+        points[:4,1] = 0.
+        self.assertFalse(discard().any())
+
+    def test_live_floor_offset_does_not_promote_a_near_echo_to_history(self):
+        # The stationary scan had a -.326 m ground plane, while old
+        # keyframes fitted a floor around -.358 m in this area.
+        xy = [[.62+dx, y] for dx in (-.08,-.03,.03,.08) for y in (0.,.09)]
+        points = np.array([[x,y,-.326] for x,y in xy] +
+                          [[.621,-.008,-.248],[.621,-.008,-.226],[.62,.01,-.20]])
+        heights = points[:,2]+.326
+        discard = grid.reference_floor_echoes(points, heights, abs(heights) <= .05)
+        self.assertGreater(points[-3,2] + .358, .10)
+        np.testing.assert_array_equal(np.flatnonzero(discard), [8])
+
     def test_known_floor_endpoint_survives_an_earlier_unclassified_voxel(self):
         points=np.array([[np.nan,0.,0.],[.01,.01,-.31],[.02,.02,-.32],
                          [.02,.02,-.20]],dtype=np.float32)

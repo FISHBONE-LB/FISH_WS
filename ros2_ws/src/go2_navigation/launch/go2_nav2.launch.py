@@ -8,12 +8,15 @@ from ament_index_python.packages import get_package_share_directory
 from nav2_common.launch import RewrittenYaml
 from go2_navigation.terrain_profiles import (
     LIO_GLOBAL_INFLATION_RADIUS,
+    apply_lio_speed_limits,
     outdoor_nav2_rewrites,
     uses_rough_terrain_navigation,
 )
 from go2_navigation.runtime_guard import acquire_navigation_lock
 from go2_navigation.safety_geometry import configured_protection
 import os
+from copy import deepcopy
+import math
 import tempfile
 import yaml
 import xml.etree.ElementTree as ET
@@ -24,25 +27,106 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
     terrain_mode = LaunchConfiguration('terrain_mode').perform(context)
     controller_mode = LaunchConfiguration('controller_mode').perform(context).lower()
     lio_mode = LaunchConfiguration('lio_mode').perform(context).lower() == 'true'
+    use_memory = LaunchConfiguration('use_obstacle_memory').perform(context).lower() == 'true'
     selected_bt = nav_to_pose_mppi_bt if controller_mode == 'mppi' else nav_to_pose_bt
     selected_controller = 'FollowPathMPPI' if controller_mode == 'mppi' else 'FollowPath'
+    params_file = LaunchConfiguration('params_file').perform(context)
+    with open(params_file, encoding='utf-8') as stream:
+        selected_params = yaml.safe_load(stream)
     if lio_mode:
         planner_frequency = 5.0
+        position_only = not selected_params['controller_server']['ros__parameters']['goal_checker'].get('check_yaw', True)
         tree = ET.parse(selected_bt)
         for item in tree.iter('LatestGoalPose'):
             item.set('anchor_frame', 'odom_lio')
+            if position_only:
+                item.set('position_only_approach', 'true')
         tree.find('.//RateController').set('hz', str(planner_frequency))
         recovery = tree.find(".//RecoveryNode[@name='NavigateRecovery']")
+        # Let transient occupancy clear while retaining the original goal.
+        # Keep the one-second retry cadence and the inner controller limits.
+        recovery.set('number_of_retries', '15')
         pipeline = recovery.find('PipelineSequence')
         planning = pipeline.find('RateController/Sequence')
-        exact = planning.find('.//ComputePathToPose')
-        exact_parent = next(parent for parent in planning.iter() if exact in list(parent))
-        exact_parent.remove(exact)
-        choose_path = ET.SubElement(exact_parent, 'Fallback')
-        choose_path.append(exact)
-        staging = ET.SubElement(choose_path, 'ComputePathToPose', exact.attrib)
-        staging.set('planner_id', 'BlockedGoalStaging')
-        ET.SubElement(pipeline, 'PathEndsAtGoal', path='{path}', goal='{planning_goal}')
+        # A single SE(2) planner owns the route. An occupied goal waits for
+        # clearance; never fall back to a 2-D route that cannot fit the body.
+        endpoint_tolerance=str(math.sqrt(2.)*.04/2.+1.e-4)
+        arrival_tolerance = float(selected_params['controller_server']['ros__parameters']
+                                  ['goal_checker']['xy_goal_tolerance'])
+        approach_offset = min(.05, arrival_tolerance / 2.) if position_only else 0.
+        path_tolerance = str(max(float(endpoint_tolerance), approach_offset + 1.e-6))
+        if position_only:
+            # Check the clicked XY even when the lattice cell centre is just
+            # outside the arrival disk. Perform this preflight once per goal.
+            root = tree.find('BehaviorTree')
+            root.remove(recovery)
+            fallback = ET.SubElement(root, 'Fallback')
+            preflight = ET.SubElement(fallback, 'Sequence')
+            ET.SubElement(preflight, 'LatestGoalPose', input='{goal}', output='{arrival_goal}',
+                          anchor_frame='odom_lio')
+            ET.SubElement(preflight, 'GoalReached', goal='{arrival_goal}', global_frame='odom_lio',
+                          robot_base_frame='base_link')
+            fallback.append(recovery)
+            branch = planning.find('Fallback/Sequence/ComputePathToPose/..')
+            # Keep the exact approach first, even during recovery. This lets
+            # a temporary obstruction clear without changing the destination.
+            choices = planning.find('Fallback')
+            commit = branch.find('RememberPlanningGoal')
+            branch.remove(commit)
+            ET.SubElement(branch, 'ConnectLatticeGoal', candidate='{candidate_path}',
+                          goal='{planning_goal}', maximum_offset=endpoint_tolerance,
+                          path='{exact_path}', connection='{goal_connection}')
+            ET.SubElement(branch, 'IsPathValid', path='{goal_connection}',
+                          server_timeout='{server_timeout}')
+            commit.set('candidate', '{exact_path}')
+            branch.append(commit)
+            # The alternative uses identical connection and validation checks.
+            retry = ET.SubElement(choices, 'RetryArrivalHeading', request='{goal}',
+                                  goal='{planning_goal}', candidate='{approach_goal}',
+                                  approach_offset=str(approach_offset), route='{approach_route}')
+            alternative = deepcopy(branch)
+            compute = alternative.find('ComputePathToPose')
+            compute.tag = 'ComputePathThroughPoses'
+            del compute.attrib['goal']
+            compute.set('goals', '{approach_route}')
+            compute.set('path', '{approach_path}')
+            alternative.remove(compute)
+            connect = alternative.find('ConnectLatticeGoal')
+            connect.set('candidate', '{approach_path}')
+            connect.set('goal', '{approach_goal}')
+            # A controller stopping 10 cm short of a 5 cm offset could
+            # leave the robot outside the original arrival disk. Reserve
+            # the offset in the controller tolerance on alternate paths.
+            controls = selected_params['controller_server']['ros__parameters']
+            controls['approach_checker'] = deepcopy(controls['goal_checker'])
+            controls['approach_checker']['xy_goal_tolerance'] = arrival_tolerance - approach_offset
+            controls['goal_checker_plugins'].append('approach_checker')
+            for sequence, checker in ((branch, 'goal_checker'), (alternative, 'approach_checker')):
+                ET.SubElement(sequence, 'SetBlackboard', output_key='arrival_checker', value=checker)
+            # Reuse a healthy path first. For a fresh near goal, try a
+            # checked pivot and straight approach before imposing a lattice
+            # heading. A blocked sweep falls through to the regular planner.
+            nearby = ET.Element('Sequence')
+            ET.SubElement(nearby, 'ShortArrivalPath', goal='{planning_goal}', candidate='{short_path}')
+            ET.SubElement(nearby, 'IsPathValid', path='{short_path}', server_timeout='{server_timeout}')
+            accept = deepcopy(commit)
+            accept.set('candidate', '{short_path}')
+            nearby.append(accept)
+            ET.SubElement(nearby, 'SetBlackboard', output_key='arrival_checker', value='goal_checker')
+            choices.insert(list(choices).index(branch), nearby)
+            # An obstacle may clear while computing the two-leg detour.
+            # Only on successful detour planning, recheck the direct route
+            # before committing to a turn. Keep both candidates independent.
+            staged = ET.SubElement(retry, 'Sequence')
+            staged.append(compute)
+            prefer_direct = ET.SubElement(staged, 'Fallback')
+            prefer_direct.append(deepcopy(branch))
+            prefer_direct.append(alternative)
+            pipeline.find('.//FollowPath').set('goal_checker_id', '{arrival_checker}')
+        for item in tree.iter('CanReusePath'):
+            item.set('endpoint_tolerance',path_tolerance)
+        ET.SubElement(pipeline, 'PathEndsAtGoal', path='{path}', goal='{planning_goal}',
+                      endpoint_tolerance=path_tolerance)
         ET.SubElement(pipeline, 'GoalReached', goal='{planning_goal}',
                       global_frame='odom_lio', robot_base_frame='base_link')
         # Keep the shared bounded wait/checked-turn recovery. Replacing it
@@ -54,19 +138,17 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             selected_bt = stream.name
     # Loading the unused MPPI optimizer also constructs its critics, buffers and
     # trajectory generator during a DWB startup. Keep the actual ROS list type.
-    with open(LaunchConfiguration('params_file').perform(context), encoding='utf-8') as stream:
-        selected_params = yaml.safe_load(stream)
     selected_params['controller_server']['ros__parameters']['controller_plugins'] = [
         selected_controller]
     # Candidate checks and global clearance share the configured physical body.
     # Local trajectory scoring still uses points plus exact execution arcs.
     if lio_mode:
-        front, rear, half_width = configured_protection(
-            LaunchConfiguration('params_file').perform(context))
-        # Smac2D uses the inscribed radius for 2D collision costs. A zero
-        # global radius can route directly beside a person where the final
-        # rectangular gate must stop. Only the existing physical width becomes
-        # a hard band. The wider inflation beyond it is a soft preference.
+        front, rear, half_width = configured_protection(params_file)
+        default_params = os.path.join(get_package_share_directory('go2_navigation'),
+                                      'config', 'nav2_params.yaml')
+        if os.path.samefile(params_file, default_params):
+            apply_lio_speed_limits(selected_params, selected_controller)
+        # Lattice checks the oriented physical rectangle along each primitive.
         global_map = selected_params['global_costmap']['global_costmap']['ros__parameters']
         global_map['footprint'] = str([
             [front, half_width], [front, -half_width],
@@ -87,19 +169,17 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
         # Keep action polling below the 200 ms replan period.
         navigator = selected_params['bt_navigator']['ros__parameters']
         navigator['bt_loop_duration'] = 50
-        # The controller still owns the exact arrival radius. The secondary
-        # BT check guards a stage-to-goal race against a fresh odometry sample.
-        navigator['goal_reached_tol'] = selected_params['controller_server'][
-            'ros__parameters']['goal_checker']['xy_goal_tolerance'] + .025
+        # Even a successful approach path cannot complete navigation until
+        # the actual base is within the original click's configured radius.
+        navigator['goal_reached_tol'] = arrival_tolerance if position_only else arrival_tolerance + .025
         planner = selected_params['planner_server']['ros__parameters']
         planner['expected_planner_frequency'] = planner_frequency
-        planner['GridBased']['plugin'] = 'go2_navigation::ExactGoalSmac2D'
-        # Widen the checked path where the existing grid shows spare room.
-        planner['GridBased']['preferred_clearance'] = 0.60
-        planner['planner_plugins'] = ['GridBased', 'BlockedGoalStaging']
-        planner['BlockedGoalStaging'] = dict(planner['GridBased'], stage_at_occupied_goal=True)
+        from go2_navigation.lattice_profile import lattice_parameters
+        planner['GridBased'] = lattice_parameters(get_package_share_directory('go2_navigation'))
+        planner['planner_plugins'] = ['GridBased']
         controller.update({
             'execution_safety.enabled': True,
+            'execution_safety.memory_required': use_memory,
             'execution_safety.point_model': (front, rear, half_width) == (0., 0., 0.),
             'execution_safety.body_front': front,
             'execution_safety.body_rear': rear,
@@ -109,6 +189,11 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             'execution_safety.unitree_constraints_required':
                 LaunchConfiguration('lidar_source').perform(context)=='unitree',
         })
+        behavior = selected_params['behavior_server']['ros__parameters']
+        behavior['spin']['plugin'] = 'go2_navigation::CheckedSpin'
+        for key, value in controller.items():
+            if key.startswith('execution_safety.'):
+                behavior['spin.' + key] = value
     with tempfile.NamedTemporaryFile(mode='w', prefix='go2_selected_controller_',
                                      suffix='.yaml', delete=False) as stream:
         yaml.safe_dump(selected_params, stream, sort_keys=False)
@@ -121,10 +206,9 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
         # static SLAM layer, but use a robot-centred window while mapping.
         rewrites.update({
             'global_costmap.global_costmap.ros__parameters.rolling_window': 'true',
-            # A 16 m window retains 8 m of goal reach per side while reducing
-            # 4 cm grid work by 36 percent relative to the previous 20 m field.
-            'global_costmap.global_costmap.ros__parameters.width': '16',
-            'global_costmap.global_costmap.ros__parameters.height': '16',
+            # Operator-selected 10 m field: 5 m from the robot to each edge.
+            'global_costmap.global_costmap.ros__parameters.width': '10',
+            'global_costmap.global_costmap.ros__parameters.height': '10',
         })
     if uses_rough_terrain_navigation(terrain_mode):
         rewrites.update(outdoor_nav2_rewrites())
@@ -134,9 +218,7 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
         # map->odom_lio, so the local controller never receives a pose jump.
         rewrites.update({
             'local_costmap.local_costmap.ros__parameters.global_frame': 'odom_lio',
-            # Historical obstacle cells must share the continuous LIO frame.
-            # Keeping them in map leaves ghosts after a loop correction; fresh
-            # rays in the corrected frame cannot reliably clear those cells.
+            # Planning and control share the continuous local odometry frame.
             'global_costmap.global_costmap.ros__parameters.global_frame': 'odom_lio',
             'bt_navigator.ros__parameters.global_frame': 'odom_lio',
             'global_costmap.global_costmap.ros__parameters.rolling_window': 'true',
@@ -152,28 +234,31 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
                 'false',
             'behavior_server.ros__parameters.global_frame': 'odom_lio',
         })
-        if LaunchConfiguration('use_obstacle_memory').perform(context).lower() == 'true':
-            rewrites.update({
-                # Retain blind obstacles once, in the evidence-based memory.
-                # The scan layer must not keep an independently uncleared copy.
-                'local_costmap.local_costmap.ros__parameters.obstacle_layer.plugin':
-                    'go2_navigation::CurrentObstacleLayer',
-                'global_costmap.global_costmap.ros__parameters.obstacle_layer.plugin':
-                    'go2_navigation::CurrentObstacleLayer',
-                'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.clearing': 'false',
-                'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.clearing': 'false',
-                # Keep just the newest scan. A fresh scan replaces its old
-                # marks immediately, and the separate update-rate watchdog
-                # still reports a stalled sensor. Memory owns blind geometry.
-                'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0',
-                'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0',
-                'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.expected_update_rate': '0.25',
-                'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.expected_update_rate': '0.25',
-                'local_costmap.local_costmap.ros__parameters.traversability_layer.map_topic':
-                    '/safety/navigation_local',
-                'global_costmap.global_costmap.ros__parameters.static_layer.map_topic':
-                    '/safety/navigation_global',
-            })
+        # Always replace the scan layer with the latest acquisition. Turning
+        # off the memory node must not resurrect a second accumulating layer.
+        rewrites.update({
+            # Keep only fresh scan marks regardless of whether the optional
+            # memory node is enabled.
+            'local_costmap.local_costmap.ros__parameters.obstacle_layer.plugin':
+                'go2_navigation::CurrentObstacleLayer',
+            'global_costmap.global_costmap.ros__parameters.obstacle_layer.plugin':
+                'go2_navigation::CurrentObstacleLayer',
+            'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.clearing': 'false',
+            'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.clearing': 'false',
+            # Keep just the newest scan. A fresh scan replaces its old
+            # marks immediately, and the separate update-rate watchdog
+            # still reports a stalled sensor.
+            'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0',
+            'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.observation_persistence': '0.0',
+            'local_costmap.local_costmap.ros__parameters.obstacle_layer.scan.expected_update_rate': '0.25',
+            'global_costmap.global_costmap.ros__parameters.obstacle_layer.scan.expected_update_rate': '0.25',
+        })
+        rewrites.update({
+            'local_costmap.local_costmap.ros__parameters.traversability_layer.map_topic':
+                '/safety/navigation_local' if use_memory else '/traversability/local',
+            'global_costmap.global_costmap.ros__parameters.static_layer.map_topic':
+                '/safety/navigation_global' if use_memory else '/traversability/global',
+        })
 
     configured_params = RewrittenYaml(
         source_file=selected_params_file,
@@ -243,7 +328,7 @@ def generate_launch_description():
     ld.add_action(DeclareLaunchArgument('use_sim_time', default_value='false'))
     ld.add_action(DeclareLaunchArgument('params_file', default_value=nav2_config))
     ld.add_action(DeclareLaunchArgument('autostart', default_value='true'))
-    ld.add_action(DeclareLaunchArgument('use_obstacle_memory', default_value='true'))
+    ld.add_action(DeclareLaunchArgument('use_obstacle_memory', default_value='false'))
     ld.add_action(DeclareLaunchArgument('lidar_source',default_value='hap',choices=['hap','unitree']))
     ld.add_action(DeclareLaunchArgument(
         'use_composition', default_value='true',

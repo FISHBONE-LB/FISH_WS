@@ -1,0 +1,5 @@
+<library path="go2_checked_spin">
+  <class name="go2_navigation::CheckedSpin" type="go2_navigation::CheckedSpin" base_class_type="nav2_core::Behavior">
+    <description>Observed full-body and progress checked recovery turn.</description>
+  </class>
+</library>

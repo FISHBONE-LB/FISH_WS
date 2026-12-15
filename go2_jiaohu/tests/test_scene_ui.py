@@ -83,7 +83,8 @@ def test_scene_buttons_change_views_and_honest_status(preview, scene):
     assert page.arm_card.badge.text() == "待接入"
     assert not page.arm_button.isEnabled()
     assert page.metric_values[2].text() == SCENES[scene]["metrics"][1][1]
-    assert page.follow_button.isHidden() == (scene != "campus")
+    assert all(btn.isHidden() for btn in (page.follow_button, page.follow_start, page.follow_stop, page.exit_button))
+    assert page.tracking_button.isVisible() == (scene == "campus")
     assert page.color_view.image is None
 
 
@@ -131,7 +132,8 @@ def test_styled_dashboard_fits_all_scenes_and_camera_uses_space(live, app, size)
             for widget in card.findChildren(QLabel):
                 if widget.parentWidget() is card and widget.isVisible():
                     assert card.rect().contains(widget.geometry())
-        assert page.arm_card.rect().contains(page.arm_button.geometry())
+        assert page.arm_button.parentWidget() is page._balanced_layout.right_rail
+        assert page._balanced_layout.right_rail.rect().contains(page.arm_button.geometry())
         view = page.color_view
         scale = min(view.width()/640, view.height()/480)
         # Native D435i 4:3 uses most of the area; the former shallow viewport
@@ -162,9 +164,109 @@ def test_real_desktop_camera_proportions_and_smaller_map(live, app, size):
             # Moderate margins are intentional: keep the frame complete while
             # reserving more width for the central auxiliary views.
             assert area/(view.width()*view.height()) >= .8
-        assert page.right_container.width() <= 340
-        assert page.right_container.width()/page.monitor_scroll.widget().width() <= .31
+        balanced = page._balanced_layout
+        assert balanced.left_rail.width() == balanced.right_rail.width()
+        assert 146 < balanced.right_rail.width() <= 210
+        assert .70 <= page.workspace.width() / page.width() <= .78
         assert page.map_card.height()/page.monitor_scroll.widget().height() <= .34
+
+
+def test_rgb_borders_move_to_map_without_shrinking_depth_or_face(live, app):
+    live.switch_page(1)
+    page = live.scene_page
+    page.timer.stop()
+    frame = QImage(640, 480, QImage.Format_RGB888)
+    frame.fill(QColor("#335566"))
+    page.snapshot = lambda: {"color": frame}
+    page.refresh()
+    for size in [(1200, 760), (1280, 800), (1024, 600), (1280, 800)]:
+        live.resize(*size)
+        for _ in range(8):
+            app.processEvents()
+        assert page.monitor_scroll.verticalScrollBar().maximum() == 0
+        if size == (1024, 600):
+            assert page.map_card.height() == 100
+            continue
+        # Check the actual rendered pixels, including the first and last row.
+        rgb = page.color_view.grab().toImage()
+        for y in (0, rgb.height() - 1):
+            assert rgb.pixelColor(rgb.width() // 2, y) == QColor("#335566")
+        assert abs(rgb.width() * .75 - rgb.height()) <= 1
+        transferred = page.map_card.height() - 116
+        assert transferred > 0 and page.map_card.height() == page.data_card.height()
+        original_rows = page.streams.geometry().height() - page.streams.verticalSpacing() + transferred
+        top = round(original_rows * .4)
+        assert page.depth_card.height() == page.feature_cards[0].height() == top
+        assert page.arm_card.height() == page.feature_cards[1].height() == original_rows - top - transferred
+
+
+@pytest.mark.parametrize("size", [(1024, 600), (1280, 800), (1440, 900), (1920, 1080)])
+def test_rail_controls_share_height_evenly_across_scenes(preview, app, size):
+    preview.resize(*size)
+    page = preview.scene_page
+    layout = page._balanced_layout
+    for scene in ("campus", "power", "forest", "campus"):
+        page.scene_buttons[scene].click()
+        for _ in range(3):
+            app.processEvents()
+        left = [*page.scene_buttons.values(), page.read_button,
+                page.face_button if scene == "campus" else layout.visual_hint, layout.device_tag]
+        right = [page.tracking_button if scene == "campus" else layout.context_button,
+                 page.lock_button if scene == "campus" else layout.context_hint,
+                 page.arm_button, page.navigation_button, page.emergency_button, layout.logs_button]
+        for a, b in zip(left, right):
+            assert a.isVisible() and b.isVisible()
+            assert abs(a.geometry().center().y() - b.geometry().center().y()) <= 1
+        centers = [item.geometry().center().y() for item in left]
+        # The second group heading occupies the gap between rows 3 and 4.
+        steps = [centers[i+1] - centers[i] for i in (0, 1, 3, 4)]
+        assert max(steps) - min(steps) <= 2
+        assert min(steps) > left[0].height()
+        assert centers[-1] - centers[0] >= .74 * layout.left_rail.height()
+
+
+def test_balanced_controls_are_outside_views_and_survive_navigation(preview, app):
+    page = preview.scene_page
+    balanced = page._balanced_layout
+    assert page.face_button.parentWidget() is balanced.left_rail
+    assert page.read_button.parentWidget() is balanced.left_rail
+    assert page.tracking_button.parentWidget() is balanced.right_rail
+    assert page.lock_button.parentWidget() is balanced.right_rail
+    assert page.navigation_button.parentWidget() is balanced.right_rail
+    assert page.emergency_button.parentWidget() is balanced.right_rail
+    for _ in range(4):
+        app.processEvents()
+    for left, right in ((page.scene_buttons["campus"], page.tracking_button),
+                        (page.scene_buttons["power"], page.lock_button),
+                        (page.scene_buttons["forest"], page.arm_button),
+                        (page.read_button, page.navigation_button),
+                        (page.face_button, page.emergency_button)):
+        assert left.y() == right.y() and left.height() == right.height()
+    page.navigation_button.click()
+    assert page.workspace.currentIndex() == 1
+    assert page.navigation_button.isVisible() and page.emergency_button.isVisible()
+    page.navigation_button.click()
+    assert page.workspace.currentIndex() == 0
+
+
+def test_logs_stay_collapsed_until_clicked_and_do_not_resize_cameras(preview, app):
+    page = preview.scene_page
+    balanced = page._balanced_layout
+    assert not balanced.logs_button.isChecked()
+    assert not page.events.isVisible() and balanced.log_drawer.isHidden()
+    page.add_event("后台记录，不自动展开")
+    assert balanced.log_drawer.isHidden()
+    for _ in range(3):
+        app.processEvents()
+    before = page.color_view.geometry().getRect()
+    balanced.logs_button.click()
+    app.processEvents()
+    assert page.events.isVisible() and "后台记录，不自动展开" in page.events.toPlainText()
+    assert page.color_view.geometry().getRect() == before
+    balanced.logs_button.click()
+    app.processEvents()
+    assert balanced.log_drawer.isHidden() and not page.events.isVisible()
+    assert page.color_view.geometry().getRect() == before
 
 
 @pytest.mark.parametrize("size", [(1200, 760), (1280, 800)])
@@ -271,6 +373,163 @@ def test_real_navigation_is_preserved_and_hiding_does_not_cancel(live):
     live.scene_page.navigation_button.click()
     assert live.navigation_page is nav
     assert nav._active
+
+
+@pytest.mark.parametrize("size", [(1024, 600), (1210, 773), (1280, 800), (1920, 1080)])
+def test_autonomous_map_uses_full_workspace_and_restores_rails(live, app, size, monkeypatch):
+    from go2_ui.navigation.rviz_view import RvizView
+    starts = []
+    monkeypatch.setattr(RvizView, "start", lambda view: starts.append((view.isVisible(), view.size())))
+    live.resize(*size)
+    live.switch_page(1)
+    page = live.scene_page
+    layout = page._balanced_layout
+    assert page.navigation_button.text() == "自主导航"
+    layout.logs_button.click()
+    page.navigation_button.click()
+    nav = live.navigation_page
+    view = nav.rviz_view
+    for _ in range(6):
+        app.processEvents()
+    assert layout.nav_rail.isVisible() and layout.right_rail.isHidden()
+    assert layout.left_rail.isHidden() and layout.log_drawer.isHidden()
+    assert not nav.side_column.isVisible() and not nav._camera_timer.isActive()
+    assert view.size() == nav.size() == live.navigation_scroll.viewport().size()
+    assert starts == [(True, view.size())]
+    assert not view.legend.isVisible() and not view.expand_button.isVisible()
+    for widget in (view.view_selector, view.reset_button, layout.controls_button,
+                   nav.restart_button, nav.stop_navigation_button,
+                   page.navigation_button, page.emergency_button, layout.logs_button):
+        assert widget.isVisible() and widget.parentWidget() is layout.nav_rail
+        assert layout.nav_rail.rect().contains(widget.geometry())
+    view.view_selector.setCurrentIndex(1)
+    assert view.view_mode == "overview"
+    before = view.size()
+    layout.controls_button.click()
+    app.processEvents()
+    assert nav.controls_dialog.isVisible() and not nav.controls_dialog.isModal()
+    assert nav.send_goal_button.isVisible() and nav.cancel_goal_button.isVisible()
+    assert nav.save_map_button.isVisible() and nav.stop_button.isVisible()
+    assert not nav.send_goal_button.autoDefault()
+    assert page.page_title.text() == "自主导航"
+    assert view.size() == before
+    page.navigation_button.click()
+    for _ in range(5):
+        app.processEvents()
+    assert not nav.controls_dialog.isVisible() and not layout.nav_rail.isVisible()
+    assert page.page_title.text() == "场景巡检工作台"
+    assert layout.left_rail.isVisible() and layout.right_rail.isVisible()
+    assert page.navigation_button.text() == "自主导航"
+    assert page.emergency_button.parentWidget() is layout.right_rail
+    assert page.emergency_button.height() == page.face_button.height()
+    assert nav.worker.commands == []
+    page.navigation_button.click()
+    page.emergency_button.click()
+    assert nav.worker.commands == [("emergency_stop",)]
+
+
+def test_startup_failure_visible_without_opening_navigation_controls(live, app):
+    live.resize(1210, 773)
+    live.switch_page(1)
+    page = live.scene_page
+    layout = page._balanced_layout
+    page.navigation_button.click()
+    nav = live.navigation_page
+    for _ in range(5):
+        app.processEvents()
+    before = nav.rviz_view.size()
+    reason = "导航未启动：机器狗尚未站稳（机身高度 0.072 m，要求至少 0.18 m）。"
+    nav._startup_failed("导航启动失败 / 已退出：" + reason)
+    app.processEvents()
+    assert layout.nav_alert.isVisible() and reason in layout.nav_alert.text()
+    assert reason in page.events.toPlainText()
+    assert nav.rviz_view.size() == before
+    assert not layout.log_drawer.isVisible() and not nav.controls_dialog.isVisible()
+    page.navigation_button.click()
+    assert not layout.nav_alert.isVisible()
+    page.navigation_button.click()
+    assert layout.nav_alert.isVisible()
+    nav._on_navigation_status("ready", "已就绪")
+    assert not layout.nav_alert.isVisible()
+    assert nav.worker.commands == []
+
+
+@pytest.fixture
+def map_controls(live, monkeypatch):
+    from tests.test_navigation_autostart import LaunchProcess
+    from go2_navigation import runtime_guard
+    monkeypatch.setattr(runtime_guard, "navigation_network_error", lambda: "")
+    monkeypatch.setattr(runtime_guard, "conflicting_navigation_processes", lambda **kw: [])
+    live.switch_page(1)
+    live.scene_page.navigation_button.click()
+    nav = live.navigation_page
+    nav._close_process = LaunchProcess()
+    nav._launch_process = LaunchProcess()
+    nav._launch_process.running = True
+    nav.worker.isRunning = lambda: False
+    nav.worker.status_updated.emit("ready", "就绪")
+    return nav
+
+
+def test_map_restart_waits_for_shutdown_and_launcher_exit(map_controls, app):
+    from PyQt5.QtCore import QProcess
+    nav = map_controls
+    old_worker = nav.worker
+    nav.restart_button.click()
+    nav.restart_button.click()
+    assert old_worker.commands == [("emergency_stop",)]
+    assert len(nav._close_process.starts) == 1
+    assert not nav.send_goal_button.isEnabled()
+    nav._close_process.running = False
+    nav._finish_close(True, "已关闭")
+    app.processEvents()
+    assert not nav._launch_process.starts
+    nav._launch_process.running = False
+    nav._on_process_finished(0, QProcess.NormalExit)
+    app.processEvents()
+    assert len(nav._launch_process.starts) == 1
+    assert nav._launch_process.starts[0][1][0].endswith("/stack_launcher.py")
+    assert nav.worker is not old_worker and nav.worker.commands == []
+    assert not nav._navigation_closed
+
+
+@pytest.mark.parametrize("action", ["stop", "failed", "hide", "emergency"])
+def test_map_restart_cannot_resume_after_interruption(map_controls, live, app, action):
+    nav = map_controls
+    nav.restart_button.click()
+    if action == "stop":
+        nav.stop_navigation_button.click()
+    if action == "hide":
+        live.scene_page.navigation_button.click()
+    if action == "emergency":
+        live.scene_page.emergency_button.click()
+    nav._launch_process.running = nav._close_process.running = False
+    nav._finish_close(action != "failed", "关闭结果")
+    app.processEvents()
+    assert len(nav._close_process.starts) == 1 and not nav._launch_process.starts
+    assert not nav._restart_after_close
+    assert nav._close_failed == (action == "failed")
+
+
+def test_map_stop_stays_closed_until_operator_restarts(map_controls, live, app):
+    nav = map_controls
+    nav.mode_combo.setCurrentIndex(1)
+    assert not nav.restart_button.isEnabled()
+    nav.mode_combo.setCurrentIndex(0)
+    nav.stop_navigation_button.click()
+    nav.stop_navigation_button.click()
+    assert len(nav._close_process.starts) == 1
+    assert nav.worker.commands == [("emergency_stop",)]
+    nav._launch_process.running = nav._close_process.running = False
+    nav._finish_close(True, "已停止")
+    live.scene_page.navigation_button.click()
+    live.scene_page.navigation_button.click()
+    app.processEvents()
+    assert nav._navigation_closed and not nav._autostart_timer.isActive()
+    assert not nav._launch_process.starts
+    nav.restart_button.click()
+    assert len(nav._launch_process.starts) == 1
+    assert len(nav._close_process.starts) == 1
 
 
 def test_scene_switch_waits_for_follow_to_release_camera(live, monkeypatch):

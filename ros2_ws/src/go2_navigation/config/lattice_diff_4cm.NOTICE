@@ -1,0 +1,9 @@
+Derived from Nav2 nav2_smac_planner 1.1.20 (Apache License 2.0):
+sample_primitives/5cm_resolution/0.5m_turning_radius/diff/output.json
+https://github.com/ros-navigation/navigation2/tree/humble/nav2_smac_planner
+
+All spatial coordinates, radii and path lengths scaled uniformly by 0.8.
+Grid resolution: 0.04 m; minimum turning radius: 0.4 m.
+Heading bins and topology unchanged (16 headings, 112 differential primitives).
+Includes in-place turns; reverse expansion disabled by the launch profile.
+Modified 2026-12-11 for the Go2 navigation costmap and local controller.

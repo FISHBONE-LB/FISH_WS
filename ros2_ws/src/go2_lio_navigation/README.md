@@ -120,18 +120,42 @@ controller has been tracking. Walking candidates include a bounded local
 speed/curvature neighbourhood to bridge the coarse velocity grid. Collision,
 braking, minimum gait and sensor-freshness checks remain mandatory.
 
-Driving voxels use 8 cm boxes within 3 m, 16 cm historical boxes from 3 to
-8 m, and 32 cm historical boxes farther away. Live snapshots retain 8 cm
-boxes. The three disjoint reference levels share the existing 16,000-point
-budget; live snapshots retain their 6,000-point budget. Rendering size
-does not change navigation-grid resolution. Smaller *sampling* voxels can
-increase point count and computation even when box size alone does not.
+Driving views use 8 cm boxes for raised geometry at all distances.
+Ground tiles use 8 cm within 3 m, 16 cm up to 8 m and 32 cm beyond.
+The three disjoint reference levels share a 16,000-point budget. The
+6,000-point live view retains measured 3-D samples and their original
+height colours. A separate 10 Hz display stream supplies confirmed 5 cm
+cell centres and measured vertical bounds within 6 m. Only supported
+samples in the current viewing session can survive the 0.25 s live
+window. Missing or stale support drops the overlay. The independent
+2 m safety snapshot and controller geometry remain unchanged.
+
+For static history, known 6–50 cm structures need three translated views
+with endpoints agreeing within 6 cm. Floor points cannot supply those votes.
+For isolated 10–13 cm returns above a broad, level patch of six measured
+floor columns, require three viewpoints to agree within 3 cm. Connected
+rows, nearby vertical structures and areas without adequate floor support
+keep the normal confirmation rule. This affects only static history.
+Measured ray clearing reserves 512 candidates for nearby 10–50 cm returns
+and 128 more for lower returns and residuals out to 5 m. Each removal
+requires two distinct crossing directions on at least three observations
+spanning 0.4 s. Current hits veto removal. For 10–13 cm historical
+returns within 2 m, the mapper retains positive crossing votes through
+intermittent misses for at most four seconds. A miss adds no evidence.
+A hit, occluding return, empty scan or a frame gap above 0.6 s resets
+the votes. This rule only updates reference geometry.
+
 Ground classifications from the matching acquisition-time fitted plane stay
 attached to their selected keyframe endpoints, including through voxelization,
 loop correction and clearing. They prevent overlapping historic floor bands
 from being recoloured as low obstacles. Unsupported height is neutral rather
 than a height guessed from the lowest part of the whole map. Nearby confirmed
-floor can merge a duplicate band up to 8 cm; real >=10 cm returns remain.
+floor can merge a duplicate band below 10 cm. Before integrating native
+scans, the mapper also excludes sub-threshold echoes above the 5 cm
+floor band when at least four nearby floor columns support the same scan.
+It retains endpoints at 10 cm and above and those without floor support.
+This selection applies to late matching planes as well. The original
+live cloud and the motion gate remain independent.
 Changed reference tiles share one contextual floor fit instead of repeating
 the same fit independently for every overlapping tile halo.
 
@@ -196,11 +220,12 @@ Unknown historical heights use the measured datum for clipping only when a
 floor is available. Restart both the UI and navigation to reload this display
 code and the controller configuration.
 
-The common LIO cruise preference is 0.75 m/s within the existing 0.80 m/s
-maximum. Passing targets 0.65 m/s when clearance permits. Recovery spins are
-capped at 1.0 rad/s; heading turns keep their 1.4 rad/s maximum. Pure-turn
-soft caution reaches that maximum at 20 cm outside the complete padded
-pivot circle, while braking and collision checks remain authoritative.
+The default LIO DWB controller prefers 0.85 m/s in open space. Passing
+targets 0.65 m/s when clearance permits. Recovery spins remain capped at
+1.0 rad/s. The forward ceiling rises from 0.80 to 0.90 m/s as clearance
+increases from 35 to 55 cm. For pure turns the ceiling rises from 1.40 to
+1.55 rad/s between 20 and 40 cm outside the padded pivot circle. Braking
+and collision checks can slow or stop the robot at any time.
 
 Internal Go2 projections enable `height_in_intensities`: LaserScan intensities
 contain height above fitted ground only for the actual nearest endpoint.
@@ -297,7 +322,23 @@ LiDAR-to-IMU extrinsic.
 | `/mapping/terrain_surface` | actual metric-height surface; intensity is terrain cost |
 | `/mapping/save` | Trigger service exporting a unique session folder |
 
-LIO navigation uses the overlaid safety grids by default. The raw `/scan_safety`
+The Unitree projector checks low front returns again before publishing XYZ
+to the display and obstacle memory. At heights of 10 to 12 cm and forward
+distances over 53 cm through 1 m, within 27.5 cm of the centreline, a compact
+group in a single frame can be a near-floor echo. A point in this region
+must match within 4 cm in odometry in two of the three preceding accepted
+scans within 240 ms. Empty frames count as misses. A nearby taller return
+within 7 cm in XY preserves the base of an object immediately. Missing pose
+or floor support bypasses this additional check. Both live laser scans,
+the independent raw near guard and the original ground threshold remain
+unchanged. The check creates no clearing rays and never deletes old cells.
+The normal memory confirmation below still applies to the resulting XYZ.
+
+Unitree LIO navigation enables obstacle memory by default. HAP retains
+its previous opt-in setting. An explicit `use_obstacle_memory` launch argument
+overrides either default. A new Unitree cell needs observations 35–300 ms
+apart in the same 5 cm world cell with compatible height intervals.
+Live braking still responds to the first hit. The raw `/scan_safety`
 lane remains at 15 Hz. Occupied cells are written from genuine deskewed XYZ
 endpoints, paired by acquisition timestamp with full 6-DoF `/Odometry_validated`
 from the localization bridge. This stream is published only after the same
@@ -579,24 +620,45 @@ translation OR minimum yaw, which otherwise admits tiny walking arcs when
 turning quickly. Genuine in-place turns and normal walking arcs remain;
 all retained candidates still use the full trajectory footprint checks.
 The LIO behavior tree checks the remaining four metres of its route at 5 Hz.
-It computes a new path when that route is blocked, the clicked goal changes,
-or the three-second refresh expires, retaining the current path otherwise.
-It retries after a 200 ms pause when planning fails. The global costmap uses a soft inflation
-radius of at least 42 cm. For the same goal, the planner checks the remaining
-route on the latest costmap and keeps it when its cost is close to the new
-route's cost. A blocked route can be replaced on the next replan.
-The planner can shift detour waypoints away from occupied cells where the
-same costmap shows more clearance. If the original goal is occupied, the behavior tree may follow a
-separate plan to a reachable waiting pose to its side. It keeps replanning
-for the original goal and only completes navigation at that goal.
+It retains a valid path to the current target until an obstacle blocks
+the route, the clicked goal changes, or controller recovery requests a replan.
+In position-only LIO navigation each retry starts at the original XY.
+Within 80 cm, a fresh base transform permits a direct candidate with a
+pivot sampled every 0.04 rad or less and a straight approach sampled
+every 2 cm or less. The full path must pass IsPathValid. If the direct
+candidate fails, lattice planning remains available. Near the goal, the
+tree rejects a lattice route that enters the arrival disk and then leaves
+by more than 40 cm from the endpoint before returning.
+The embedded RViz gold line uses /visualization/navigation_active_path.
+The UI forwards the suffix from /navigation/tracking_path only during an
+active navigation goal and clears it on goal changes, termination, loss
+of localization or 750 ms of silence. /plan remains available for diagnostics.
+Each alternate heading uses an entry pose 72 cm before its endpoint to
+align the approach. If four alternate headings at the original XY fail,
+the planner can shift the endpoint towards the initial robot position by
+half the arrival tolerance (capped at 5 cm). Alternate paths reserve this
+offset by using a tighter controller tolerance (5 cm by default).
+The lattice planner checks both legs, and the tree validates the final
+cell-centre connection. Completion requires the actual base to be within
+the configured tolerance of the original click. A final direct-plan check
+before committing to a detour avoids unnecessary turns if an obstacle has
+just cleared. If blocked, the outer recovery waits one second between
+attempts and allows up to 15 retries.
 DWB gives more weight to following the current path
 so it can take a detour that initially moves away from the goal. The controller
 checks projected returns against the HAP near-contact region along its braking
 arc. In a narrow passage, DWB navigation uses both measured walls to steer
 the 76 × 35 cm protected body toward the middle. The stable-rotation shim
-preserves its ramp and direction on replans to the same goal. Commands pass
-through the independent collision
-monitor and observation freshness gate before reaching the base:
+preserves its ramp and direction on replans to the same goal. A checked
+reposition runs to its bounded endpoint while every remaining segment is
+rechecked. Corridor and short detour commands limit acceleration during
+established walking. During forward tracking, acceleration toward cruise
+is limited to 0.60 m/s² when the adjusted trajectory passes the current
+safety checks. Small steering corrections are filtered over 0.10 s.
+Stops, pivots and reverse commands bypass this preference. Short arcs preserve the target curvature to within
+0.06 rad/s of the yaw rate for the selected speed. Each adjusted path
+must pass the execution and costmap checks. The independent collision
+monitor and observation freshness gate check commands before reaching the base.
 
 ```text
 controller -> smoother (/cmd_vel) -> collision monitor (/cmd_vel_safe)
@@ -668,16 +730,16 @@ An obstacle stop always resets this continuation budget to zero. New forward
 observations are required before restarting. Scan reception, scan header age,
 footprint and command deadlines remain independently enforced.
 
-All terrain selections share a 0.80 m/s forward ceiling and 1.40 rad/s yaw
-ceiling. Fifty-Hz open-loop smoothing retains 0.85 m/s² forward acceleration,
-1.10 m/s² braking and 2.00/2.20 rad/s² yaw acceleration/deceleration. Measured
-clearance still lowers translation toward 0.26 m/s in tight passages; independent
+The stock LIO profile uses a 0.90 m/s forward ceiling and 1.55 rad/s yaw
+ceiling across terrains. Fifty-Hz open-loop smoothing retains 0.85 m/s² forward
+acceleration, 1.10 m/s² braking and 2.60 rad/s² yaw acceleration and deceleration.
+Soft limits fall to 0.40 m/s and 0.70 rad/s in tight passages. Independent
 collision and observation-freshness gates remain active. The controller slows
 near the goal and accepts a position within 0.10 m without final yaw alignment.
 Legacy terrain selection retains localization/progress settings, without separate
 motion, inflation or costmap-size overrides.
 
-In open space, DWB applies a soft preference for at least 0.65 m/s when
+In open space, LIO DWB applies a soft preference for 0.85 m/s when
 clearance permits and the goal is more than 1 m away. This preference disappears
 in tight clearance and never admits a rejected collision/gait candidate. While
 measured translation is established, small same-goal replans can stay with the
@@ -697,9 +759,9 @@ and the specific reason, input and output of a safety intervention.
 The independent physical execution envelope remains 0.76 x 0.35 m. LIO global
 planning retains its physical-width hard band and 0.42 m soft inflation, while
 local inflation remains 0.18 m. The local controller window is 5 x 5 m. Live
-terrain grids are 6 x 6 m locally and 16 x 16 m globally, with a matching
-16 x 16 m rolling Nav2 global window (36% fewer cells than 20 x 20 m).
-Targets must lie inside this current planning window, approximately 8 m per
+terrain grids are 6 x 6 m locally and 10 x 10 m globally, with a matching
+10 x 10 m rolling Nav2 global window.
+Targets must lie inside this current planning window, approximately 5 m per
 axis from the robot with room for the route; long detours can require intermediate
 goals. Saved reference-map extent is independent of this window. The raw lidar,
 odometry, loop-closure descriptors and 5 m obstacle-observation range are retained.
@@ -932,9 +994,9 @@ terrain validation.
 
 ## Position-only arrival and runtime ownership
 
-Default arrival is within **0.05 m of the original clicked position**, using
-the current localization estimate; final yaw is ignored. This is a software
-criterion, not a guarantee of 5 cm world-referenced localization accuracy.
+Default arrival is within **0.10 m of the original clicked position** using
+the current localization estimate. Final yaw is ignored. World-referenced
+accuracy also depends on localization error.
 `StableGoalChecker.check_yaw=false` bypasses heading and capture hysteresis;
 `rotate_to_goal_heading=false` prevents the controller from aligning the
 arrow on arrival. The final 0.30 m uses a footprint-checked position approach
@@ -950,7 +1012,7 @@ publishes the terminal zero. Competing stop decisions at that boundary can
 otherwise stop and restart the gait while the action is still active. Final
 steering accepts a forward ray through the inner 80% of the position circle,
 instead of continuously turning toward its exact centre. This changes the
-collision-checked approach arc, not the goal checker's 0.05 m criterion.
+collision-checked approach arc while preserving the selected goal tolerance.
 Final steering now matches curvature to remaining distance. If the permitted
 turn radius cannot enter the accepted disk, it tries a footprint-checked
 alignment or the normal DWB detour rather than driving past the target with

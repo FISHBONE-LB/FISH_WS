@@ -48,13 +48,14 @@ def main():
         row=[time.monotonic()-began]+value;rows[name].append(row)
         journal.write(json.dumps([name,row],default=json_scalar)+'\n')
     def cloud(name,m):
-        fields=[f for f in ('x','y','z','height_above_ground','rgb','display_size') if any(v.name==f for v in m.fields)]
+        fields=[f for f in ('x','y','z','height_above_ground','rgb','display_size','origin_x','origin_y','origin_z') if any(v.name==f for v in m.fields)]
         data=read_points(m,field_names=fields)
         key=name+'_%04d'%counts[name];counts[name]+=1
         arrays[key]=np.column_stack([data[f] for f in fields])
         add(name,[ns(m.header),m.header.frame_id,fields,key])
     transient=QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
-    for name,topic in [('body','/cloud_registered_body'),('obstacles','/obstacles/deskewed'),
+    for name,topic in [('raw','/utlidar/cloud'),('rays','/unitree/near_clearance_segments'),
+                       ('body','/cloud_registered_body'),('obstacles','/obstacles/deskewed'),
                        ('history','/mapping/historical_structure'),
                        ('display','/visualization/navigation_structure_voxels'),
                        ('live','/visualization/navigation_live_voxels')]:

@@ -96,6 +96,14 @@ def reference_samples(message):
 
 def xy_keys(points, size=STRUCTURE_SIZE):
     cells = np.floor(points[:, :2]/size).astype(np.int64)
+    if len(cells):
+        lower=cells.min(axis=0)
+        extent=cells.max(axis=0)-lower+1
+        if int(extent[0])*int(extent[1]) <= np.iinfo(np.int64).max:
+            shifted=cells-lower
+            # Call-local exact lexicographic keys. All comparisons below use
+            # subsets of this same array; no structured per-field sort needed.
+            return shifted[:,0]*extent[1]+shifted[:,1]
     return np.ascontiguousarray(cells).view([('x', '<i8'), ('y', '<i8')]).ravel()
 
 
@@ -120,12 +128,33 @@ def reference_geometry_arrays(points, heights):
     support = np.isfinite(reported) & (np.abs(reported) <= .01)
     # A duplicate low band often falls across a rendering-cell boundary.
     # Require two distinct measured floor columns nearby and agreement with
-    # its already fitted plane; retain real >=10 cm objects and unknowns.
+    # its already fitted plane; retain >=10 cm objects and unknowns.
     floor_indices = np.flatnonzero(support)
     _,first = np.unique(keys[floor_indices],return_index=True)
     floor_indices = floor_indices[first]
+    unknown=np.flatnonzero(~np.isfinite(reported))
+    if len(floor_indices)>=4 and len(unknown):
+        # Late/missing acquisition labels can leave grey speckles on measured
+        # ground. Reclassify only an EXISTING point within 2 cm of a broad,
+        # coherent patch of four independently observed floor columns.
+        # Do not fill empty space, bridge a step, or relabel raised unknowns.
+        distance,near=cKDTree(points[floor_indices,:2]).query(
+            points[unknown,:2],k=4,distance_upper_bound=.18)
+        valid=np.isfinite(distance).all(axis=1)
+        ids=unknown[valid];patch=points[floor_indices[near[valid]]]
+        if len(ids):
+            floor_z=np.median(patch[:,:,2],axis=1)
+            xy=patch[:,:,:2]-patch[:,:,:2].mean(axis=1,keepdims=True)
+            broad=np.linalg.eigvalsh(np.einsum('nki,nkj->nij',xy,xy)/4.)[:,0]>=.0005
+            matched=(np.ptp(patch[:,:,2],axis=1)<=.025)&broad&(
+                np.abs(points[ids,2]-floor_z)<=.02)
+            ids=ids[matched]
+            if len(ids):
+                points=points.copy();heights=heights.copy();reported=reported.copy()
+                points[ids,2]=floor_z[matched]
+                heights[ids]=reported[ids]=0.;support[ids]=True
     candidates = np.flatnonzero(np.isfinite(reported) &
-                                (reported > .01) & (reported <= .08+1.e-6))
+                                (reported > .01) & (reported < .10-1.e-6))
     if len(floor_indices)>=2 and len(candidates):
         distance,neighbours = cKDTree(points[floor_indices,:2]).query(
             points[candidates,:2],k=2,distance_upper_bound=.15)
@@ -141,8 +170,8 @@ def reference_geometry_arrays(points, heights):
     np.minimum.at(floor, index[support], points[support, 2])
     floor_at = floor[index]
     low_band = support | (np.isfinite(floor_at) & np.isfinite(reported) &
-                (reported >= -.05) & (reported <= .08+1.e-6) &
-                (np.abs(points[:, 2]-floor_at) <= .08+1.e-6))
+                (reported >= -.05) & (reported < .10-1.e-6) &
+                (np.abs(points[:, 2]-floor_at) < .10-1.e-6))
     chosen = np.flatnonzero(support)
     chosen = chosen[np.lexsort((points[chosen,2],index[chosen]))]
     _, first = np.unique(index[chosen], return_index=True)
@@ -179,14 +208,19 @@ def reference_structure_keep(ground,raised,heights):
     return keep
 
 
-def reference_display_samples(points, heights, center, limit=16000):
+def reference_display_samples(points, heights, center, limit=16000,
+                              structure_confirmed=False):
     """Bound total history while keeping dense, observed near-field coverage.
 
     Coarsen distant geometry into larger boxes instead of dropping arbitrary
     fine floor cells across the whole map. Never invent missing floor returns.
     """
     ground,raised,h = reference_geometry_arrays(points,heights)
-    keep=reference_structure_keep(ground,raised,h)
+    # Multi-view confirmation already rejects isolated transient structure.
+    keep = (np.ones(len(h), dtype=bool) if structure_confirmed
+            else reference_structure_keep(ground, raised, h))
+    # Occlusion and distance are not observations of free space. Only
+    # measured clearance at the mapper may remove a confirmed obstacle.
     raised,h=raised[keep],h[keep]
     points = np.concatenate((ground,raised));heights = np.r_[np.zeros(len(ground)),h]
     distance = np.linalg.norm(points[:,:2]-np.asarray(center)[:2],axis=1)
@@ -197,8 +231,15 @@ def reference_display_samples(points, heights, center, limit=16000):
         # Preserve the most raised/unsupported return when coarse geometry
         # shares a voxel with ground; a floor sample cannot hide that object.
         candidates = candidates[np.argsort(-np.nan_to_num(heights[candidates],nan=np.inf),kind='stable')]
-        _,first=reference_voxel_indices(points[candidates],size,len(candidates),size)
-        groups.append(candidates[first])
+        floor=np.isfinite(heights[candidates])&(np.abs(heights[candidates])<=.01)
+        observed_floor=candidates[floor]
+        _,first=np.unique(xy_keys(points[observed_floor],size),return_index=True)
+        observed_floor=observed_floor[first]
+        structure=candidates[~floor]
+        _,first=reference_voxel_indices(points[structure],size,len(structure),size)
+        # Keep both a measured floor and a low object in a coarse cell. They
+        # remain separate height-coloured boxes, not a second 2-D overlay.
+        groups.append(np.r_[observed_floor,structure[first]])
     counts=np.array([len(g) for g in groups]);quotas=counts.copy()
     if counts.sum()>limit:
         quotas=np.minimum(counts,np.array([int(limit*.65),int(limit*.25),int(limit*.10)]))
@@ -207,10 +248,26 @@ def reference_display_samples(points, heights, center, limit=16000):
             extra=min(remaining,int(counts[i]-quotas[i]));quotas[i]+=extra;remaining-=extra
     selected=[];sizes=[]
     for group,quota,size in zip(groups,quotas,STRUCTURE_LOD_SIZES):
-        if len(group)>quota:group=group[np.linspace(0,len(group)-1,quota,dtype=np.int64)]
+        if len(group)>quota:
+            # Preserve observed floor columns before thinning vertical stacks.
+            # Keep at least half of a crowded level for actual structures;
+            # a large wall must not punch random holes in a measured floor.
+            floor=group[np.isfinite(heights[group])&(np.abs(heights[group])<=.01)]
+            raised=group[~(np.isfinite(heights[group])&(np.abs(heights[group])<=.01))]
+            floor_quota=min(len(floor),max(int(quota)//2,int(quota)-len(raised)))
+            if len(floor)>floor_quota:
+                floor=floor[np.linspace(0,len(floor)-1,floor_quota,dtype=np.int64)]
+            raised_quota=int(quota)-len(floor)
+            if len(raised)>raised_quota:
+                raised=raised[np.linspace(0,len(raised)-1,raised_quota,dtype=np.int64)]
+            group=np.r_[floor,raised]
         selected.extend(group);sizes.extend([size]*len(group))
     selected=np.asarray(selected,dtype=np.int64)
-    return points[selected],heights[selected],np.asarray(sizes,dtype=np.float32)
+    # Keep the distance-dependent sampling budget, but only enlarge ground
+    # tiles. An isolated object must not grow from 8 cm to a 32 cm cube.
+    sizes=np.asarray(sizes,dtype=np.float32)
+    sizes[~(np.isfinite(heights[selected]) & (np.abs(heights[selected])<=.01))]=STRUCTURE_SIZE
+    return points[selected],heights[selected],sizes
 
 
 def flat_reference_display(points,heights):
@@ -252,7 +309,7 @@ def historical_layers(message):
 def live_scan_stamp(message, ground, now):
     stamp = Time.from_msg(message.header.stamp)
     age = (now - stamp).nanoseconds / 1e9
-    if age > .4 or not message.width or any(f.name == 'unclassified' for f in message.fields):
+    if age > .4 or any(f.name == 'unclassified' for f in message.fields):
         return None, True
     if (age < -.05 or ground is None or ground.header.frame_id != message.header.frame_id or
             abs((Time.from_msg(ground.header.stamp) - stamp).nanoseconds) > 200_000_000):
@@ -260,7 +317,7 @@ def live_scan_stamp(message, ground, now):
     return stamp, False
 
 
-def live_voxels(message, ground, transform):
+def live_samples(message, ground, transform):
     points = cloud_coordinates(message)
     points = points[np.sum(points[:, :2] ** 2, axis=1) <= 6.0 ** 2]
     p, q = ground.pose.position, ground.pose.orientation
@@ -273,39 +330,80 @@ def live_voxels(message, ground, transform):
     axis = np.array([q.x, q.y, q.z])
     cross = np.cross(axis, points)
     points = points + 2 * (q.w * cross + np.cross(axis, cross)) + [p.x, p.y, p.z]
+    return points, heights
+
+
+def live_voxels(message, ground, transform):
+    points, heights = live_samples(message, ground, transform)
     header = Header(stamp=message.header.stamp, frame_id='odom_lio')
     return height_voxels(header, points, heights, LIVE_SIZE, 1800)
 
 
 class RollingLiveVoxels:
-    """One bounded 360-degree display snapshot, with acquisition-time expiry.
+    """Keep actual coloured samples only while their 3-D cells are supported.
 
-    Never consumed by navigation. New voxels replace overlapping old voxels;
-    RViz need not pile clouds on top of one another to fill a scan cycle.
+    All rendering runs in the viewer. Neither cached measurements nor their
+    colours feed back into the controller or the historical map.
     """
     def __init__(self, window=.25):
         self.window = window
         self.frames = []
-        self.last_stamp = None
+        self.reset()
+
+    def on_memory(self, message):
+        self.memory = message if message.header.frame_id == 'odom_lio' else None
+        if self.memory is None or not message.width:
+            self.confirmed = np.empty((0, 4))
 
     def reset(self):
         self.frames.clear()
         self.last_stamp = None
+        self.memory = None
+        self.confirmed = np.empty((0, 4))
+
+    def _retain(self, samples, stamp):
+        memory = self.memory
+        if memory is None or not memory.width:
+            return np.empty((0, 4))
+        age = stamp - Time.from_msg(memory.header.stamp).nanoseconds
+        if abs(age) > 400_000_000:
+            return np.empty((0, 4))
+        cells = cloud_coordinates(memory, ('x','y','z_min','z_max'))
+        if not len(cells):
+            return np.empty((0, 4))
+        # Match the original endpoints, before rounding to RViz box centres.
+        # Empty vertical space between returns must never become a solid wall.
+        candidates = np.concatenate((samples, self.confirmed))
+        keys = xy_keys(np.vstack((cells[:, :2], candidates[:, :2])), .05)
+        occupied, lookup = np.unique(keys[:len(cells)], return_index=True)
+        wanted = keys[len(cells):]
+        idx = np.minimum(np.searchsorted(occupied, wanted), len(occupied)-1)
+        bounds = cells[lookup[idx]]
+        supported = ((occupied[idx] == wanted) &
+                     (candidates[:, 2] >= bounds[:, 2] - .001) &
+                     (candidates[:, 2] <= bounds[:, 3] + .001))
+        retained = candidates[supported]
+        _, first = reference_voxel_indices(retained[:, :3], LIVE_SIZE, 6000)
+        return retained[first]
 
     def update(self, message, ground, transform):
-        display = live_voxels(message, ground, transform)
         stamp = Time.from_msg(message.header.stamp).nanoseconds
         if self.last_stamp is not None and stamp <= self.last_stamp:
             self.reset()
         self.last_stamp = stamp
-        values = read_points(display).copy()
+        xyz, heights = live_samples(message, ground, transform)
+        _, first = reference_voxel_indices(xyz, LIVE_SIZE, 1800)
+        current = np.column_stack((xyz[first], heights[first]))
         self.frames = [(s,a) for s,a in self.frames if stamp-s <= self.window*1.e9]
-        self.frames.append((stamp,values))
+        self.frames.append((stamp,current))
         self.frames = self.frames[-8:]
-        values = np.concatenate([a for _,a in reversed(self.frames)])
-        xyz = np.column_stack([values[k] for k in ('x','y','z')])
-        _,indices = reference_voxel_indices(xyz,LIVE_SIZE,6000)
-        return create_cloud(display.header,FIELDS,values[indices])
+        # Several recent frames bridge the delay until a second observation
+        # confirms a cell. New measurements take precedence over old colours.
+        recent = np.concatenate([a for _,a in reversed(self.frames)])
+        self.confirmed = self._retain(recent, stamp)
+        samples = np.concatenate((recent, self.confirmed))
+        header = Header(stamp=message.header.stamp, frame_id='odom_lio')
+        return height_voxels(header, samples[:, :3], samples[:, 3], LIVE_SIZE, 6000)
 
     def expire(self, now, force=False):
         if self.last_stamp is None or (not force and

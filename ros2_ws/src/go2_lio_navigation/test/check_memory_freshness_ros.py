@@ -20,6 +20,7 @@ import numpy as np
 import rclpy
 from rclpy.qos import QoSProfile, DurabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import Bool, String
 from ament_index_python.packages import get_package_prefix
 
@@ -38,8 +39,16 @@ def main():
 
     def status(m):
         state['memory'] = json.loads(m.data)
-        state['samples'].append(state['memory']['scan_age'])
 
+    def snapshot(message):
+        # Sample the actual protection stream. Status is diagnostic-only
+        # at 2 Hz and cannot measure the age of each protective snapshot.
+        if message.header.frame_id == 'odom_lio':
+            stamp = message.header.stamp
+            age = f.get_clock().now().nanoseconds - stamp.sec*10**9 - stamp.nanosec
+            state['samples'].append(age/1.e9)
+
+    f.create_subscription(PointCloud2, '/safety/remembered_obstacles', snapshot, qos_profile_sensor_data)
     f.create_subscription(String, '/safety/obstacle_memory_status', status,
                           QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
     f.create_subscription(String, '/safety/motion_diagnostics',
@@ -66,6 +75,8 @@ def main():
         start([str(projector), '--ros-args', '-r', '__node:=freshness_projector',
                '-r', 'cloud_in:=/test/cloud_fast', '-r', 'scan:=/scan_safety',
                '-r', 'obstacle_points:=/obstacles/deskewed', '-p', 'target_frame:=base_link',
+               # Match the production deskewed projector and reliable memory subscriber.
+               '-p', 'use_best_effort:=false', '-p', 'ground_pose_topic:=/odom',
                '-p', 'ground_filter_enabled:=true', '-p', 'observed_free_space_only:=true',
                '-p', 'range_min:=0.25', '-p', 'range_max:=5.5', '--log-level', 'warn'])
         executable = Path(get_package_prefix('go2_lio_navigation')) / 'lib/go2_lio_navigation'

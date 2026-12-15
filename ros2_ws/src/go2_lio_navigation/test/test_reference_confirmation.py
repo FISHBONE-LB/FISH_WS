@@ -12,6 +12,79 @@ from builtin_interfaces.msg import Time
 
 
 class ReferenceConfirmationTests(unittest.TestCase):
+    def test_moving_return_and_floor_cannot_confirm_a_low_ghost(self):
+        points=np.array([[1.601,.1,.2],[1.64,.1,.2],[1.679,.1,.2]])
+        origins=np.array([[0.,0.],[.125,0.],[.25,0.]])
+        ground=np.zeros(3,bool)
+        def confirmed():
+            return confirmed_reference_selection(points,ground,origins,np.arange(3),
+                                                   return_low_confirmation=True)[1]
+        self.assertEqual(len(confirmed()),0)
+        points[2,0]=1.62
+        self.assertEqual(len(confirmed()),3)
+        ground[0]=True
+        np.testing.assert_array_equal(confirmed(),[0])
+
+    def test_rotational_roundoff_cannot_invent_a_third_body_location(self):
+        points=np.tile([1.61,.1,.2],(3,1))
+        origins=np.array([[0.,0.],[1.e-8,-1.e-8],[.25,0.]])
+        _,stable=confirmed_reference_selection(points,np.zeros(3,bool),origins,np.arange(3),
+                                               return_low_confirmation=True)
+        self.assertEqual(len(stable),0)
+        origins[1]=[.125,0.]
+        _,stable=confirmed_reference_selection(points,np.zeros(3,bool),origins,np.arange(3),
+                                               return_low_confirmation=True)
+        self.assertEqual(len(stable),3)
+
+    def test_isolated_floor_band_needs_tighter_endpoint_agreement_across_views(self):
+        floor = np.array([[x,y,0.] for x in np.arange(.5,2.1,.08)
+                          for y in np.arange(-.5,.55,.08)],dtype=np.float32)
+        def visible(samples, tower=False):
+            observations, masks, origins = {}, {}, {}
+            for i, x in enumerate(samples):
+                cloud = np.vstack((floor, [x,.11,.112]))
+                if tower:
+                    cloud = np.vstack((cloud, [1.62,.11,.27]))
+                observations[i] = cloud
+                masks[i] = cloud[:,2] == 0.
+                origins[i] = np.tile([i*.125,0.], (len(cloud),1))
+            _, h = ReferenceTileCache(.05,.05,.10).update(observations,masks,origins)
+            return bool(np.any((h >= .10) & (h < .13)))
+        self.assertFalse(visible([1.61,1.63,1.66]))
+        self.assertTrue(visible([1.61,1.62,1.63]))
+        self.assertTrue(visible([1.61,1.63,1.66], tower=True))
+
+    def test_isolation_rule_requires_floor_and_protects_connected_geometry(self):
+        from environment_grid import isolated_floor_returns
+        floor = np.array([[x,y,0.] for x in np.arange(-.4,.41,.08)
+                          for y in np.arange(-.4,.41,.08)])
+        def selected(points):
+            return isolated_floor_returns(points, points[:,2], np.ones(len(points),bool))
+        speck = np.array([[0.,0.,.112]])
+        self.assertFalse(len(selected(speck)))
+        self.assertEqual(len(selected(np.vstack((floor,speck)))),1)
+        self.assertFalse(len(selected(np.vstack((floor,speck,[.10,0.,.11],[-.10,0.,.11])))))
+        self.assertFalse(len(selected(np.vstack((floor,speck,[.02,0.,.21])))))
+
+    def test_supported_low_structure_needs_three_body_locations_even_when_far(self):
+        floor=np.array([[x,y,0.] for x in np.arange(0.,2.1,.1)
+                        for y in np.arange(-.5,.6,.1)],dtype=np.float32)
+        cloud=np.vstack((floor,[[1.61,.11,.2],[1.61,-.21,.8]])).astype(np.float32)
+        mask=np.r_[np.ones(len(floor),bool),False,False]
+        observations={};masks={};origins={};cache=ReferenceTileCache(.05,.05,.10)
+        for key,x in enumerate((0.,.1,.3),1):
+            observations[key]=cloud.copy();masks[key]=mask.copy()
+            origins[key]=np.tile([x,0.],(len(cloud),1))
+            points,heights=cache.update(observations,masks,origins)
+            self.assertTrue(np.any(heights==0.))
+            self.assertTrue(np.any(np.linalg.norm(points-[1.61,-.21,.8],axis=1)<.02))
+            low=np.any(np.linalg.norm(points-[1.61,.11,.2],axis=1)<.02)
+            self.assertEqual(bool(low),key==3)
+        # A corrected/removed view must revoke stale corroboration as well.
+        origins[3]=np.zeros_like(origins[3])
+        points,_=cache.update(observations,masks,origins)
+        self.assertFalse(np.any(np.linalg.norm(points-[1.61,.11,.2],axis=1)<.02))
+
     def test_close_pending_floor_far_and_unknown_provenance_are_distinct(self):
         points=np.array([[.61,.1,-.2],[.2,.2,-.35],[1.4,.1,-.2],[.3,.1,-.2]])
         origins=np.zeros((4,2));origins[-1]=np.nan

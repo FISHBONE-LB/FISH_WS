@@ -62,12 +62,26 @@ def main():
     state = {}
     node.create_subscription(PointCloud2,'/safety/native_near_constraints',
         lambda msg:state.update({'native_constraints':msg}),qos_profile_sensor_data)
+    node.create_subscription(PointCloud2,'/safety/remembered_obstacles',
+        lambda msg:state.update({'memory':msg}),qos_profile_sensor_data)
+    node.create_subscription(PointCloud2,'/visualization/confirmed_obstacle_cells',
+        lambda msg:state.update({'display_cells':msg}),qos_profile_sensor_data)
     ray_stamps = deque(maxlen=16)
-    node.create_subscription(PointCloud2, '/unitree/near_clearance_rays',
-        lambda msg: ray_stamps.append(msg.header.stamp)
-        if msg.header.frame_id == 'unitree_lidar_aligned' and msg.width else None, 4)
+    def record_segments(msg):
+        if msg.header.frame_id!='unitree_lidar_aligned' or not msg.width:return
+        fields={f.name:f for f in msg.fields}
+        assert set(fields)=={'x','y','z','origin_x','origin_y','origin_z'}
+        dtype=np.dtype({'names':['ox','oy','oz'],'formats':['<f4']*3,
+            'offsets':[fields[k].offset for k in ('origin_x','origin_y','origin_z')],
+            'itemsize':msg.point_step})
+        values=np.frombuffer(msg.data,dtype=dtype,count=msg.width)
+        state['moving_segments']=bool(np.any(np.abs(values['ox'])>.005))
+        ray_stamps.append(msg.header.stamp)
+    node.create_subscription(PointCloud2, '/unitree/near_clearance_segments',
+        record_segments, 4)
     for name, kind in (
         ('/scan', LaserScan), ('/scan_safety', LaserScan), ('/traversability/local', OccupancyGrid),
+        ('/safety/navigation_global', OccupancyGrid), ('/safety/navigation_local', OccupancyGrid),
         ('/lio/localization_valid', Bool), ('/unitree/navigation_source/valid', Bool),
         ('/go2/navigation_motion_enabled', Bool), ('/unitree/navigation_source/status', String),
     ):
@@ -87,13 +101,19 @@ def main():
     last_scan = 0.
     last_feedback = 0.
     body_velocity = 0.
+    position_x=0.
+    last_pose_time=time.monotonic()
 
     def tick(with_obstacle=False, send_cloud=True, reset=False):
-        nonlocal last_scan, last_feedback
+        nonlocal last_scan, last_feedback, position_x, last_pose_time
+        steady=time.monotonic()
+        position_x+=body_velocity*(steady-last_pose_time)
+        last_pose_time=steady
         now = node.get_clock().now().nanoseconds - epoch - (5_000_000_000 if reset else 0)
         pose = Odometry(header=Header(stamp=Time(nanoseconds=now).to_msg(), frame_id='odom'),
                         child_frame_id='base_link')
         pose.pose.pose.orientation.w = 1.
+        pose.pose.pose.position.x=position_x
         odom.publish(pose)
         if time.monotonic() - last_feedback >= .05:
             feedback = SportModeState()
@@ -166,23 +186,58 @@ def main():
         parameters=node.create_client(GetParameters,'/controller_server/get_parameters')
         wait_for(parameters.service_is_ready,2.)
         required=parameters.call_async(GetParameters.Request(
-            names=['FollowPath.execution_safety.unitree_constraints_required']))
+            names=['FollowPath.execution_safety.unitree_constraints_required',
+                   'FollowPath.execution_safety.memory_required']))
         wait_for(required.done,2.)
         assert required.result().values[0].bool_value
+        assert required.result().values[1].bool_value
         node.destroy_client(parameters)
+        assert 'obstacle_memory' in node.get_node_names()
+        wait_for(lambda: 'memory' in state and state['memory'].header.frame_id=='odom_lio'
+                 and all('/safety/navigation_'+k in state for k in ('local','global')),5.)
+        for service,names,expected in (
+            ('/global_costmap/global_costmap/get_parameters',
+             ['width','height','rolling_window','resolution','static_layer.map_topic','obstacle_layer.plugin'],
+             [10,10,True,.04,'/safety/navigation_global','go2_navigation::CurrentObstacleLayer']),
+            ('/local_costmap/local_costmap/get_parameters',
+             ['traversability_layer.map_topic','obstacle_layer.plugin'],
+             ['/safety/navigation_local','go2_navigation::CurrentObstacleLayer']),
+            ('/scan_safety_gate/get_parameters',['memory_required'],[True]),
+            ('/behavior_server/get_parameters',['spin.execution_safety.memory_required'],[True]),
+            ('/planner_server/get_parameters',['GridBased.plugin'],['nav2_smac_planner/SmacPlannerLattice']),
+        ):
+            client=node.create_client(GetParameters,service)
+            wait_for(client.service_is_ready,3.)
+            future=client.call_async(GetParameters.Request(names=names));wait_for(future.done,3.)
+            for parameter,want in zip(future.result().values,expected):
+                got={1:parameter.bool_value,2:parameter.integer_value,3:parameter.double_value,
+                     4:parameter.string_value}.get(parameter.type)
+                assert got==want,(service,names,got,want)
+            node.destroy_client(client)
+        print('PASS production default: confirmed obstacle memory, shared 10 m map and current scans',flush=True)
         assert not nearby_hit()
         assert not any(math.isfinite(v) and v<.35 for v in state['/scan_safety'].ranges)
         assert node.count_publishers('/livox/lidar') == 0
         wait_for(lambda: anchor_state(True), 3.)
-        body_velocity = .10
+        body_velocity = .20
         wait_for(lambda: anchor_state(False), 2.)
+        wait_for(lambda:state.get('moving_segments',False),2.)
         body_velocity = 0.
-        print('PASS stationary reference engages on fresh feedback and releases on measured motion', flush=True)
+        print('PASS stationary reference releases and measured per-ray origins continue during motion', flush=True)
         appeared = wait_for(nearby_hit, .7, with_obstacle=True)
         wait_for(lambda:any(math.isfinite(h) for h in state['/scan_safety'].intensities),
                  .4,with_obstacle=True)
         wait_for(lambda:state['native_constraints'].width>0,.4,with_obstacle=True)
         assert {f.name for f in state['native_constraints'].fields}=={'x','y','evidence_age'}
+        wait_for(lambda:state['memory'].width>0,1.5,with_obstacle=True)
+        wait_for(lambda:'display_cells' in state and state['display_cells'].width>0,
+                 1.5,with_obstacle=True)
+        display=state['display_cells']
+        assert display.header.frame_id=='odom_lio'
+        assert [f.name for f in display.fields]==['x','y','z_min','z_max']
+        bounds=np.frombuffer(display.data,dtype='<f4').reshape(-1,4)
+        assert np.isfinite(bounds).all() and np.all(bounds[:,3]>=bounds[:,2])
+        print('PASS confirmed display cells contain measured height bounds',flush=True)
         removed = wait_for(lambda: not nearby_hit(), .7)
         assert valid('/unitree/navigation_source/valid')
         dropped = wait_for(lambda: not valid('/unitree/navigation_source/valid') and
@@ -198,7 +253,9 @@ def main():
         assert shutdown.result().success
         wait_for(lambda: '/unitree/navigation_source/status' in state and bool(json.loads(
             state['/unitree/navigation_source/status'].data)['fault']), 1.5, reset=True)
-        assert not valid('/unitree/navigation_source/valid')
+        # Status and validity use independent DDS subscriptions; callback order
+        # is not a validity guarantee. Require the actual invalidation promptly.
+        wait_for(lambda:not valid('/unitree/navigation_source/valid'),.30,reset=True)
         assert process.poll() is None
         print(f'PASS dynamic scan appearance {appeared*1000:.0f} ms, removal {removed*1000:.0f} ms, '
               f'cloud dropout invalidated source and localization in {dropped*1000:.0f} ms')

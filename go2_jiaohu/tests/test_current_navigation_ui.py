@@ -143,7 +143,7 @@ def test_embedded_profile_preserves_goal_dispatch_and_map_topics():
     for mode in ('drive', 'follow', 'overview'):
         displays = build_ui_rviz_profile(source, mode)['Visualization Manager']['Displays']
         paths = [d for d in displays if d['Class'] == 'rviz_default_plugins/Path' and d['Enabled']]
-        assert [d['Topic']['Value'] for d in paths] == ['/plan']
+        assert [d['Topic']['Value'] for d in paths] == ['/visualization/navigation_active_path']
         assert paths[0]['Buffer Length'] == 1
         assert all(d['Keep'] == 1 for d in displays if d['Class'] == 'rviz_default_plugins/Odometry')
         clouds = [d['Topic']['Value'] for d in displays
@@ -192,6 +192,76 @@ def test_3d_structure_flattens_display_floor_and_preserves_obstacle_height():
     # 20 cm above it. Metric input is retained for navigation and export.
     assert sorted(data['z']+STRUCTURE_VOXEL_SIZE/2) == pytest.approx([-.275, -.275, -.075])
     assert len(set(data['rgb'])) == 2
+
+
+def test_tracking_display_clears_on_goal_change_end_and_stale_stream():
+    from nav_msgs.msg import Path as NavPath
+    from geometry_msgs.msg import PoseStamped
+    from unittest.mock import Mock
+    worker = RosNavigationWorker()
+    worker._node = Mock()
+    worker._node.get_clock().now.return_value.nanoseconds = 10_000_000_000
+    worker._tracking_display_pub = Mock()
+    worker._localization_valid = True
+    sent = worker._tracking_display_pub.publish
+    def status(key, code):
+        info = SimpleNamespace(goal_id=SimpleNamespace(uuid=[key]*16))
+        worker._on_navigation_status(SimpleNamespace(status_list=[
+            SimpleNamespace(goal_info=info, status=code)]))
+    path = NavPath()
+    path.header.frame_id = 'odom_lio'
+    path.header.stamp.sec = 10
+    path.poses = [PoseStamped(), PoseStamped()]
+    worker._on_path(path)
+    assert not sent.called
+    status(1, 2)
+    worker._on_path(path)
+    assert sent.call_args.args[0] == path
+    worker._node.get_clock().now.return_value.nanoseconds += 200_000_000
+    status(2, 2)
+    assert not sent.call_args.args[0].poses
+    worker._on_path(path)
+    assert sent.call_count == 2
+    path.header.stamp.nanosec = 200_000_000
+    worker._on_path(path)
+    status(2, 4)
+    assert sent.call_count == 4 and not sent.call_args.args[0].poses
+    status(3, 2)
+    worker._on_path(path)
+    worker._path_seen_at -= 1.
+    worker._driving_cloud_pub = Mock()
+    worker._driving_cloud_pub.get_subscription_count.return_value = 0
+    worker._structure_cloud_pub = worker._driving_cloud_pub
+    worker._structure_lod_pubs = worker._driving_subs = []
+    worker._live_voxels = Mock()
+    worker._update_driving_display()
+    assert sent.call_count == 6 and not sent.call_args.args[0].poses
+
+
+def test_external_navigation_reports_planner_failures_and_new_goal_resets_them():
+    import time
+    worker = RosNavigationWorker()
+    def status(key, code):
+        info = SimpleNamespace(goal_id=SimpleNamespace(uuid=[key]*16))
+        worker._on_navigation_status(SimpleNamespace(status_list=[
+            SimpleNamespace(goal_info=info, status=code)]))
+    def notice():
+        return worker._navigation_notice(time.monotonic())
+    error = SimpleNamespace(name='planner_server', msg='GridBased: goal is occupied with no tolerance')
+    status(1, 6)
+    assert not notice()
+    status(2, 2)
+    worker._on_planner_log(error)
+    assert '机身空间不足' in notice() and '重试' in notice()
+    assert '机身空间不足' not in worker._navigation_notice(time.monotonic()+3.)
+    status(2, 6)
+    assert '中止' in notice() and '机身空间不足' in notice()
+    status(3, 2)
+    assert not notice()
+    worker._on_motion_diagnostics(SimpleNamespace(data='{"stop_reason":"execution_below_gait"}'))
+    assert '稳定步速' in notice()
+    status(3, 4)
+    assert not notice()
 
 
 def test_standalone_driving_view_uses_ui_voxel_sizes_and_drops_unmatched_ground():
@@ -331,7 +401,13 @@ def test_path_is_transformed_to_navigation_map_frame(monkeypatch):
     results = []
     worker.path_updated.connect(results.append)
     pose = SimpleNamespace(pose=SimpleNamespace(position=SimpleNamespace(x=1., y=2.)))
-    worker._on_path(SimpleNamespace(header=SimpleNamespace(frame_id='map'), poses=[pose]))
+    from unittest.mock import Mock
+    worker._node = Mock()
+    worker._node.get_clock().now.return_value.nanoseconds = 10_000_000_000
+    worker._tracking_display_pub = Mock()
+    worker._external_goal_active = worker._localization_valid = True
+    header = SimpleNamespace(frame_id='map', stamp=SimpleNamespace(sec=10, nanosec=0))
+    worker._on_path(SimpleNamespace(header=header, poses=[pose]))
     assert results == [[(11.,22.)]]
 
 

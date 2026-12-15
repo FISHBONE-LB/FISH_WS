@@ -38,6 +38,10 @@ public:
       parent.lock(), name + ".stage_at_occupied_goal", rclcpp::ParameterValue(false));
     nav2_util::declare_parameter_if_not_declared(
       parent.lock(), name + ".preferred_clearance", rclcpp::ParameterValue(0.0));
+    nav2_util::declare_parameter_if_not_declared(
+      parent.lock(),name+".direct_path_max_cost",rclcpp::ParameterValue(20));
+    nav2_util::declare_parameter_if_not_declared(
+      parent.lock(),name+".shortcut_max_cost",rclcpp::ParameterValue(0));
     stage_at_occupied_goal_ = parent.lock()->get_parameter(name + ".stage_at_occupied_goal").as_bool();
   }
 
@@ -84,6 +88,11 @@ private:
     const double travel_weight = node->get_parameter(_name + ".cost_travel_multiplier").as_double();
     const bool allow_unknown = node->get_parameter(_name + ".allow_unknown").as_bool();
     const double clearance = node->get_parameter(_name + ".preferred_clearance").as_double();
+    const auto direct_cost=node->get_parameter(_name+".direct_path_max_cost").as_int();
+    const auto shortcut_cost=node->get_parameter(_name+".shortcut_max_cost").as_int();
+    if (direct_cost<0 || direct_cost>80 || shortcut_cost<0 || shortcut_cost>80) {
+      throw nav2_core::PlannerException("Invalid safe route cost band");
+    }
     auto * map = costmap_ros_->getCostmap();
     const auto & origin = start.pose.position;
     // Check the cheap known-free route before running A*. Recheck the live
@@ -97,7 +106,7 @@ private:
     {
       std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*map->getMutex());
       const std::vector<geometry_msgs::msg::PoseStamped> target{goal};
-      if (std::isfinite(route_cost(*map, origin, target.begin(), target.end(), false, 0.0, 20))) {
+      if (std::isfinite(route_cost(*map, origin, target.begin(), target.end(), false, 0.0,direct_cost))) {
         nav_msgs::msg::Path direct;
         direct.header.frame_id = start.header.frame_id;
         direct.header.stamp = node->now();
@@ -146,6 +155,7 @@ private:
     path.poses.push_back(exact);
     if (std::isfinite(clearance) && clearance > 0.0) {
       widen_path(*map, origin, path, clearance, allow_unknown);
+      simplify_path(*map,path,travel_weight,shortcut_cost);
     }
 
     if (switch_margin > 0.0 && previous_plan_.header.frame_id == path.header.frame_id &&
@@ -162,7 +172,11 @@ private:
             allow_unknown, travel_weight);
         const auto new_cost = route_cost(*map, origin, path.poses.begin(), path.poses.end(),
             allow_unknown, travel_weight);
-        if (std::isfinite(old_cost) && old_cost <= new_cost + switch_margin) {
+        if (std::isfinite(old_cost) && old_cost <= new_cost + switch_margin &&
+          route_cost(*map,origin,nearest,previous_plan_.poses.end(),allow_unknown,0.) <=
+          route_cost(*map,origin,path.poses.begin(),path.poses.end(),allow_unknown,0.)+.03 &&
+          heading_change(nearest,previous_plan_.poses.end()) <=
+          heading_change(path.poses.begin(),path.poses.end()) + .15) {
           path.poses.assign(nearest, previous_plan_.poses.end());
           if (distance(origin, path.poses.front().pose.position) > 1.e-6) {
             path.poses.insert(path.poses.begin(), start);
@@ -182,6 +196,73 @@ private:
   {
     double x{}, y{}, distance{};
   };
+
+  // Bounded visibility shortcuts remove repeated small bends without moving
+  // into a higher-cost band or crossing an unknown/occupied diagonal corner.
+  static void simplify_path(const nav2_costmap_2d::Costmap2D & map,
+    nav_msgs::msg::Path & path,double weight,unsigned char safe_band)
+  {
+    const auto original=path.poses;
+    if (original.size()<3) {return;}
+    std::vector<double> length(original.size(),0.),cost(original.size(),0.);
+    for (std::size_t i=1;i<original.size();++i) {
+      length[i]=length[i-1]+distance(original[i-1].pose.position,original[i].pose.position);
+      cost[i]=cost[i-1]+route_cost(map,original[i-1].pose.position,
+        original.begin()+i,original.begin()+i+1,false,weight,252);
+    }
+    // Unknown-space planning remains unchanged; it is never shortcut evidence.
+    if (!std::isfinite(cost.back())) {return;}
+    std::vector<geometry_msgs::msg::PoseStamped> result{original.front()};
+    for (std::size_t i=0;i+1<original.size();) {
+      std::size_t end=i+1;
+      while (end+1<original.size() && length[end+1]-length[i]<=4.0) {++end;}
+      unsigned char peak=0;
+      std::vector<unsigned char> peaks(end-i+1,0);
+      for (std::size_t j=i;j<=end;++j) {
+        unsigned int x,y;
+        if (!map.worldToMap(original[j].pose.position.x,original[j].pose.position.y,x,y)) {return;}
+        peak=std::max(peak,map.getCost(x,y));peaks[j-i]=peak;
+      }
+      std::size_t chosen=i+1;
+      const std::size_t stride=std::max<std::size_t>(1,(end-i+23)/24);
+      for (std::size_t j=end;j>i+1;) {
+        const auto shortcut=route_cost(map,original[i].pose.position,
+          original.begin()+j,original.begin()+j+1,false,weight,std::max(safe_band,peaks[j-i]));
+        const bool safe_shorter=safe_band>0 && std::isfinite(route_cost(map,
+          original[i].pose.position,original.begin()+j,original.begin()+j+1,false,0.,safe_band));
+        if (std::isfinite(shortcut) && (safe_shorter || shortcut<=cost[j]-cost[i]+1.e-6)) {
+          chosen=j;break;
+        }
+        if (j<=i+1+stride) {break;}
+        j-=stride;
+      }
+      const auto & a=original[i].pose.position;
+      const auto & b=original[chosen].pose.position;
+      const int steps=std::max(1,static_cast<int>(std::ceil(distance(a,b)/map.getResolution())));
+      for (int k=1;k<steps;++k) {
+        auto p=original[i];const double t=static_cast<double>(k)/steps;
+        p.pose.position.x=a.x+t*(b.x-a.x);p.pose.position.y=a.y+t*(b.y-a.y);
+        result.push_back(p);
+      }
+      result.push_back(original[chosen]);i=chosen;
+    }
+    orient_path(result);path.poses=std::move(result);
+  }
+
+  template<class Iterator>
+  static double heading_change(Iterator first,Iterator end)
+  {
+    if (first==end) {return 0.;}
+    auto previous=first++;double total=0.,heading=0.;bool have_heading=false;
+    for (;first!=end;previous=first++) {
+      const auto & a=previous->pose.position;const auto & b=first->pose.position;
+      if (distance(a,b)<1.e-6) {continue;}
+      const double next=std::atan2(b.y-a.y,b.x-a.x);
+      if (have_heading) {total+=std::abs(std::remainder(next-heading,2.*M_PI));}
+      heading=next;have_heading=true;
+    }
+    return total;
+  }
 
   static ObstacleDistance nearest_obstacle(
     const nav2_costmap_2d::Costmap2D & map, const geometry_msgs::msg::Point & p, double radius)

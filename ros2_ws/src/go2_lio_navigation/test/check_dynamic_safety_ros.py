@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from unitree_near_guard import ROTATION, TRANSLATION
 import rclpy
-from geometry_msgs.msg import Twist, PolygonStamped, Point32
+from geometry_msgs.msg import TwistStamped, Twist, PolygonStamped, Point32
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan, PointCloud2, PointField
 from std_msgs.msg import String
@@ -51,6 +51,8 @@ def main():
     n.create_subscription(String, '/safety/motion_diagnostics', lambda m: diagnostics.append(json.loads(m.data)), 1)
     n.create_subscription(Request, '/api/sport/request', lambda m: requests.append(
         (time.monotonic(), m.header.identity.api_id)), 10)
+    rejections = []
+    n.create_subscription(TwistStamped, '/safety/rejected_gait', rejections.append, 10)
     state = dict(raw='clear', obstacle=None, scan_enabled=True, moving_feedback=True,
                  vx=.6, vy=0., wz=0., corridor=False)
     state['unitree'] = 'clear'
@@ -226,11 +228,49 @@ def main():
         spin(.35)
         assert samples[-1][1]==0. and not diagnostics[-1]['startup_allowed'],diagnostics[-1]
         results['stale_or_opposite_intent_stays_stopped'] = True
+        assert not any(abs(abs(m.twist.linear.x)-.4)<1.e-6 for m in rejections)
         state.update(side_point=False,obstacle=.55,planned=(.4,0.))
         spin(.35)
         assert samples[-1][1]==0. and not diagnostics[-1]['startup_allowed'],diagnostics[-1]
+        until(lambda: any(abs(m.twist.linear.x-.4)<1.e-6 for m in rejections), .7)
+        assert samples[-1][1] == 0.
+        results['blocked_plan_reported_during_smoother_ramp'] = True
         results['unsafe_full_intent_stays_stopped'] = True
         state.update(side_point=False,obstacle=None,vx=.6,wz=0.,planned=None)
+        ready()
+        state.update(vx=.24)
+        spin(.3)
+        # One shallow safety-limited gait dip must not create a zero pulse.
+        # There is still a full checked stopping arc, and no speed is raised.
+        began=time.monotonic()
+        state.update(obstacle=.69)
+        until(lambda: diagnostics[-1].get('gait_transition_allowed'),.3)
+        assert 0.<samples[-1][1]<.22,diagnostics[-1]
+        state.update(vx=.3,obstacle=None)
+        spin(.20)
+        assert all(v>0. for t,v in samples if t>=began),samples[-20:]
+        results['brief_checked_gait_dip_has_no_stop_pulse']=True
+        state.update(vx=.24)
+        spin(.3)
+        state.update(vx=.24,obstacle=.69)
+        until(lambda: diagnostics[-1].get('gait_transition_allowed'),.3)
+        until(lambda: samples[-1][1]==0.,.25)
+        spin(.15)
+        assert samples[-1][1]==0.,diagnostics[-1]
+        state.update(planned=(.24, 0.))
+        until(lambda: any(abs(m.twist.linear.x-.24)<1.e-6 and m.header.frame_id=='base_link'
+                          for m in rejections), .6)
+        assert samples[-1][1] == 0.
+        state.update(planned=None)
+        results['repeated_veto_sent_upstream_while_stopped']=True
+        results['persistent_sub_gait_constraint_still_stops']=True
+        state.update(vx=.6,obstacle=None)
+        ready();state.update(vx=.24);spin(.3)
+        state.update(vx=.24,obstacle=.69)
+        until(lambda: diagnostics[-1].get('gait_transition_allowed'),.3)
+        state.update(obstacle=.30)
+        stopped('hard_contact_interrupts_gait_transition')
+        state.update(vx=.6,obstacle=None)
         ready()
         state.update(vx=.3,height_evidence=.4,height_sweep='static_layers',sweep_index=0)
         began=time.monotonic();spin(.9)

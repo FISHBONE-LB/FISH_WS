@@ -40,7 +40,7 @@ class EnvironmentTerrainDisplay(Node):
                          durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.output = self.create_publisher(PointCloud2, '/visualization/environment_terrain', qos)
         self.localized = False
-        self.create_subscription(PointCloud2, '/mapping/terrain_surface', self.on_cloud, qos)
+        self.terrain_subscription = None
         self.create_subscription(Bool, '/lio/localization_valid', self.on_localization_valid, qos)
         self.last_size = None
         self.history_qos = qos
@@ -56,6 +56,14 @@ class EnvironmentTerrainDisplay(Node):
         self.create_timer(1./15., self.update_driving_view)
 
     def update_driving_view(self):
+        # Do not request an expensive elevation raster while only the 3-D
+        # driving view is visible. A late terrain viewer receives latched data.
+        if self.output.get_subscription_count() and self.terrain_subscription is None:
+            self.terrain_subscription=self.create_subscription(
+                PointCloud2,'/mapping/terrain_surface',self.on_cloud,self.history_qos)
+        elif not self.output.get_subscription_count() and self.terrain_subscription is not None:
+            self.destroy_subscription(self.terrain_subscription)
+            self.terrain_subscription=None
         if not (self.structure.get_subscription_count() or self.live.get_subscription_count() or
                 any(p.get_subscription_count() for p in self.structure_lods)):
             for subscription in self.driving_subscriptions:
@@ -73,6 +81,8 @@ class EnvironmentTerrainDisplay(Node):
             self.driving_subscriptions = [
                 self.create_subscription(PointCloud2, '/mapping/historical_structure',
                                          self.on_driving_structure, self.history_qos),
+                self.create_subscription(PointCloud2, '/visualization/confirmed_obstacle_cells',
+                    self.live_voxels.on_memory, qos_profile_sensor_data),
                 self.create_subscription(PointCloud2, '/obstacles/deskewed',
                     lambda msg: setattr(self, 'driving_scan', msg), qos_profile_sensor_data),
                 self.create_subscription(PoseStamped, '/perception/deskewed_ground_plane',

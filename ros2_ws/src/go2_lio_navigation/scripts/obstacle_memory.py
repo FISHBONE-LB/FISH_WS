@@ -34,7 +34,7 @@ from tf2_ros import Buffer, TransformListener
 
 from background_budget import BackgroundBudget
 from go2_navigation.runtime_guard import acquire_process_lock, spin_with_signals
-from obstacle_memory_model import (ObstacleMemory,RayEvidence,navigation_grid,clearing_delta,
+from obstacle_memory_model import (ObstacleMemory,RayEvidence,MovingRayEvidence,navigation_grid,clearing_delta,
                                    reference_clear_volumes,memory_checkpoint,restore_checkpoint,
                                    FAST_CLEAR_RADIUS, MOVING_CLEAR_RADIUS)
 from dynamic_obstacles import DynamicObstacles
@@ -98,19 +98,20 @@ def full_pose_transform(odometry,relative):
     return result
 
 
-def cloud_points(cloud,transform):
+def cloud_points(cloud,transform,names=('x','y','z')):
     fields={f.name:f for f in cloud.fields}
-    if cloud.height!=1 or not all(k in fields and fields[k].datatype==7 for k in ('x','y','z')):
+    if cloud.height!=1 or not all(k in fields and fields[k].datatype==7 and
+            fields[k].count==1 and fields[k].offset+4<=cloud.point_step for k in names):
         raise ValueError('Unsupported raw XYZ cloud layout')
     q=transform.transform.rotation;x,y,z,w=q.x,q.y,q.z,q.w
     rotation=np.array([[1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w)],
         [2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w)],
         [2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]])
     p=transform.transform.translation;origin=np.array([p.x,p.y,p.z])
-    dtype=np.dtype({'names':['x','y','z'],'formats':['>f4' if cloud.is_bigendian else '<f4']*3,
-        'offsets':[fields[k].offset for k in ('x','y','z')],'itemsize':cloud.point_step})
+    dtype=np.dtype({'names':list(names),'formats':['>f4' if cloud.is_bigendian else '<f4']*3,
+        'offsets':[fields[k].offset for k in names],'itemsize':cloud.point_step})
     data=np.frombuffer(cloud.data,dtype=dtype,count=cloud.width)
-    return np.einsum('ij,kj->ki',rotation,np.column_stack([data[k] for k in ('x','y','z')]))+origin,origin
+    return np.einsum('ij,kj->ki',rotation,np.column_stack([data[k] for k in names]))+origin,origin
 
 
 def compute_clearing(memory,scan,pose,cloud,transform):
@@ -153,7 +154,13 @@ def compute_clearing_delta(geometry,stamp,previous_stamp,pose,cloud,transform,cl
     near_rays=None
     if near_clearance_cloud is not None:
         near_points,_=cloud_points(near_clearance_cloud,transform)
-        near_rays=RayEvidence(near_points,origin,minimum_horizontal_range=.01)
+        names={f.name for f in near_clearance_cloud.fields}
+        if names.intersection(('origin_x','origin_y','origin_z')):
+            # Malformed/partial new metadata must not fall back to one origin.
+            origins,_=cloud_points(near_clearance_cloud,transform,('origin_x','origin_y','origin_z'))
+            near_rays=MovingRayEvidence(near_points,origins)
+        else:
+            near_rays=RayEvidence(near_points,origin,minimum_horizontal_range=.01)
     updates=clearing_delta(geometry,RayEvidence(points,origin),pose,stamp,previous_stamp,
                            # The parent checks sensor continuity; this gap is
                            # between background jobs, bounded by the evidence window.
@@ -255,6 +262,11 @@ class RememberedObstacles(Node):
         self.clearing_removed=0
         latched = QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.points_pub = self.create_publisher(PointCloud2,'/safety/remembered_obstacles',1)
+        # Display support is independent of the 2 m controller snapshot.
+        self.display_cells_pub = self.create_publisher(
+            PointCloud2, '/visualization/confirmed_obstacle_cells',
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+        self.create_timer(.10, self.publish_display_cells)
         self.clear_pub = self.create_publisher(PointCloud2,'/safety/cleared_obstacle_volumes',10)
         self.status_pub = self.create_publisher(String,'/safety/obstacle_memory_status',latched)
         self.maps = {}
@@ -286,7 +298,7 @@ class RememberedObstacles(Node):
                          else ReliabilityPolicy.BEST_EFFORT))
         self.create_subscription(PointCloud2,cloud_topic,self.on_cloud,raw_cloud_qos)
         if self.lidar_source=='unitree':
-            self.create_subscription(PointCloud2,'/unitree/near_clearance_rays',
+            self.create_subscription(PointCloud2,'/unitree/near_clearance_segments',
                                      self.on_unitree_rays,raw_cloud_qos)
         ground_topic=self.declare_parameter('ground_plane_topic','/perception/deskewed_ground_plane').value
         self.create_subscription(PoseStamped,ground_topic,self.on_ground_plane,latest_cloud)
@@ -325,6 +337,7 @@ class RememberedObstacles(Node):
         if not self.localized:
             # Replace transient-local navigation snapshots immediately. Keep
             # memory itself: loss of localization is not proof of free space.
+            self.memory.pending_hits.clear()
             self.publish_maps(force=True)
 
     def save_state(self,request,response):
@@ -373,6 +386,11 @@ class RememberedObstacles(Node):
 
     def on_unitree_rays(self,msg):
         if msg.header.frame_id!='unitree_lidar_aligned':return
+        fields={f.name:f for f in msg.fields}
+        if msg.height!=1 or len(msg.data)<msg.width*msg.point_step or not all(
+                k in fields and fields[k].datatype==7 and fields[k].count==1 and
+                fields[k].offset+4<=msg.point_step
+                for k in ('x','y','z','origin_x','origin_y','origin_z')):return
         key=(msg.header.stamp.sec,msg.header.stamp.nanosec)
         self.unitree_rays[key]=msg
         while len(self.unitree_rays)>16:self.unitree_rays.pop(next(iter(self.unitree_rays)))
@@ -593,7 +611,8 @@ class RememberedObstacles(Node):
                 # only relaxes subsequent clearing; it must not delay new hits.
                 tracking_due='positive_only' not in fields and self.cpu_budget.due('tracking',10.,5.)
                 tracking_memory=self.memory.cells.copy() if tracking_due else None
-                accepted=self.memory.mark_xyz(points,pose,stamp)
+                accepted=self.memory.mark_xyz(points,pose,stamp,
+                    confirm_new=self.lidar_source=='unitree')
                 self.geometry = None
                 self.fast_processing_ms=1000*(time.perf_counter()-started)
                 self.max_fast_processing_ms=max(self.max_fast_processing_ms,self.fast_processing_ms)
@@ -658,9 +677,9 @@ class RememberedObstacles(Node):
         if self.stamp is not None:
             msg.header.stamp = self.stamp  # Actual last processed scan time, never refreshed by this timer.
         msg.header.frame_id = self.frame if valid else 'unavailable'
-        points = self.geometry_snapshot()[:, :2] if valid else np.empty((0, 2))
+        points = self.geometry_snapshot() if valid else np.empty((0, 7))
         if valid:
-            delta = points - self.pose[:2]
+            delta = points[:, :2] - self.pose[:2]
             points = points[np.sum(delta*delta, axis=1) <= 4.]
         msg.height, msg.width, msg.point_step = 1,len(points),12
         msg.row_step = 12*len(points)
@@ -668,12 +687,43 @@ class RememberedObstacles(Node):
         msg.fields = [PointField(name=k,offset=i*4,datatype=PointField.FLOAT32,count=1)
                       for i,k in enumerate(('x','y','z'))]
         xyz = np.zeros((len(points), 3), dtype='<f4')
-        xyz[:, :2] = points
+        xyz[:, :2] = points[:, :2]
+        # The controller consumes XY. Provide the observed height band
+        # midpoint for the 3-D display, in the same odometry frame.
+        z = .5 * (points[:, 5] + points[:, 6])
+        xyz[:, 2] = np.where(np.isfinite(z), z, 0.)
         # ROS's bytes setter validates every byte twice in Python. A typed
         # array uses the generated fast path and keeps the same wire layout.
         msg.data = array('B', xyz.tobytes())
         self.points_cache_key,self.points_cache=key,msg
         self.points_pub.publish(msg)
+
+    def publish_display_cells(self):
+        """Send measured vertical bounds only to active visualizers."""
+        if not self.display_cells_pub.get_subscription_count():
+            return
+        valid = self.localized and self.pose is not None and self.fault is None
+        msg = PointCloud2()
+        if self.stamp is not None:
+            msg.header.stamp = self.stamp
+        msg.header.frame_id = self.frame if valid else 'unavailable'
+        cells = self.geometry_snapshot() if valid else np.empty((0, 7))
+        if len(cells):
+            delta = cells[:, :2] - self.pose[:2]
+            cells = cells[(np.sum(delta*delta, axis=1) <= 6.**2) &
+                          np.isfinite(cells[:, 5:7]).all(axis=1)]
+        # Cell centres avoid float32 rounding onto a neighbouring 5 cm key.
+        data = np.empty((len(cells), 4), dtype='<f4')
+        size = self.memory.resolution
+        data[:, :2] = (np.floor(cells[:, :2]/size)+.5)*size
+        data[:, 2:] = cells[:, 5:7]
+        msg.height, msg.width, msg.point_step = 1, len(data), 16
+        msg.row_step = 16*len(data)
+        msg.is_dense = True
+        msg.fields = [PointField(name=k,offset=i*4,datatype=PointField.FLOAT32,count=1)
+                      for i,k in enumerate(('x','y','z_min','z_max'))]
+        msg.data = array('B', data.tobytes())
+        self.display_cells_pub.publish(msg)
 
     def flush_reference_clears(self):
         if not self.deferred_reference_clears or not self.localized:return
@@ -744,6 +794,7 @@ class RememberedObstacles(Node):
             'skipped_stale':self.skipped_stale,'unclassified_scans':self.unclassified_scans,
             'cleared_cells':self.memory.cleared,'raw_frame_paired':self.raw_paired,
             'unitree_ray_frame_paired':self.unitree_ray_frame_paired,
+            'native_clearing_transport':'per_point_origin_v1',
             'clearing_policy':'motion_evidence_v11_moving_priority',
             'dynamic_tracks_confirmed':self.motion.confirmed_tracks,
             'dynamic_history_cells':len(self.motion.dynamic_cells),
@@ -767,6 +818,7 @@ class RememberedObstacles(Node):
             'fast_processing_ms':round(self.fast_processing_ms,3),
             'max_fast_processing_ms':round(self.max_fast_processing_ms,3),
             'tracking_processing_ms':round(self.tracking_processing_ms,3),
+            'pending_hits':len(self.memory.pending_hits),
             'clearing_busy':self.clearing is not None,
             'clearing_source_age':(self.get_clock().now().nanoseconds/1.e9-self.clearing_context[1]
                                    if self.clearing_context is not None else None),

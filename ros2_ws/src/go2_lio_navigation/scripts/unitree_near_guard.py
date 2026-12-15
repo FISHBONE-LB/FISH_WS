@@ -12,7 +12,7 @@ from turn_clearance import braking_speed_scale
 
 
 from go2_perception.unitree_cloud import (
-    ROTATION, TRANSLATION, decode_cloud, factory_transform_error,
+    ROTATION, TRANSLATION, decode_cloud, factory_transform_error, l1_housing_returns,
 )
 
 
@@ -78,7 +78,8 @@ class UnitreeNearGuard:
         # Keep the initial relative clock anchor. Do not chase growing delay.
         lag = received-stamp-self.anchor
         valid = valid and -.08 <= lag <= .15
-        real = np.isfinite(points).all(1) & (np.linalg.norm(points, axis=1) > .01)
+        real = (np.isfinite(points).all(1) & (np.linalg.norm(points, axis=1) > .01) &
+                ~l1_housing_returns(points))
         body = points[real] @ ROTATION.T + TRANSLATION
         # Observe the front and adjacent corridor walls. This is a candidate
         # region, NOT an unconditional stop box. Own-body exclusion stays put.
@@ -130,7 +131,8 @@ class UnitreeNearGuard:
         self.geometry_key = key
         return self.motion_points
 
-    def motion_scale(self, vx, vy, wz, steady, pose, half_length=None, half_width=None):
+    def motion_scale(self, vx, vy, wz, steady, pose, half_length=None, half_width=None,
+                     minimum_translation=.22):
         """Check the requested stopping arc; safe turns do not need empty space.
 
         Every return is checked, including a single thin pole. Source health
@@ -154,7 +156,8 @@ class UnitreeNearGuard:
         # One centimetre numerical/measurement margin, never costmap inflation.
         # Include the oldest retained acquisition interval in the stopping arc.
         age = max((steady-t for t, _, _ in self.history), default=steady-self.received)
-        scale = braking_speed_scale(points, vx, vy, wz, length+.01, width+.01, age)
+        scale = braking_speed_scale(points, vx, vy, wz, length+.01, width+.01, age,
+                                    minimum_translation)
         return scale, 'unitree_braking_arc_blocked' if scale == 0. else 'none'
 
     def reason(self, steady):

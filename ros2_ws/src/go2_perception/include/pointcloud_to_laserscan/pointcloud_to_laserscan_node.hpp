@@ -52,6 +52,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "pointcloud_to_laserscan/ground_plane.hpp"
+#include "pointcloud_to_laserscan/low_return_confirmation.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
@@ -99,8 +100,12 @@ private:
   bool level_scan_;
   double tolerance_;
   bool ground_filter_enabled_;
+  bool confirm_low_returns_;
+  LowReturnConfirmation low_returns_;
+  FrontLowReturnHistory front_history_;
   bool require_ground_for_scan_;
   rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr scan_mirror_;
+  bool observed_clearance_in_intensities_{false};
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr obstacle_mirror_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr ground_mirror_;
   bool observed_free_space_only_;

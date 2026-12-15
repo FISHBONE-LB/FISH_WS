@@ -1,6 +1,24 @@
 """Parameter overlays for terrain-specific Go2 navigation behavior."""
 
 LIO_GLOBAL_INFLATION_RADIUS = 0.42
+LIO_MAX_LINEAR_SPEED = 0.90
+LIO_MAX_YAW_RATE = 1.55
+
+
+def apply_lio_speed_limits(params, selected_controller='FollowPath'):
+    """Set controller and smoother limits together for the stock LIO profile."""
+    controller = params['controller_server']['ros__parameters'][selected_controller]
+    controller['rotate_to_heading_angular_vel'] = LIO_MAX_YAW_RATE
+    if selected_controller == 'FollowPath':
+        # Keep roughly the same grid spacing for low-speed walking and steering.
+        controller.update(max_vel_x=LIO_MAX_LINEAR_SPEED, max_speed_xy=LIO_MAX_LINEAR_SPEED,
+                          max_vel_theta=LIO_MAX_YAW_RATE, vx_samples=10, vtheta_samples=23)
+    else:
+        controller.update(vx_max=LIO_MAX_LINEAR_SPEED, wz_max=LIO_MAX_YAW_RATE)
+    smoother = params['velocity_smoother']['ros__parameters']
+    smoother['max_velocity'][0] = LIO_MAX_LINEAR_SPEED
+    smoother['max_velocity'][2] = LIO_MAX_YAW_RATE
+    smoother['min_velocity'][2] = -LIO_MAX_YAW_RATE
 
 
 def lio_dwb_tuning():
@@ -10,10 +28,11 @@ def lio_dwb_tuning():
         'angular_disengage_threshold': 0.18,
         'forward_sampling_distance': 0.60,
         'position_approach_distance': 0.45,
+        'goal_approach_speed': 0.36,
         'corridor_alignment': True,
         'corridor_max_width': 0.70,
         'GaitSafety.scale': 8.0,
-        'GaitSafety.preferred_cruise_speed': 0.75,
+        'GaitSafety.preferred_cruise_speed': 0.85,
         'GaitSafety.cruise_weight': 2.0,
         'walking_heading_limit': 0.95,
         'debug_trajectory_details': False,

@@ -12,6 +12,7 @@
 #include "dwb_plugins/xy_theta_iterator.hpp"
 #include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
+#include "go2_navigation/motion_geometry.hpp"
 
 namespace go2_navigation
 {
@@ -46,10 +47,9 @@ public:
     while (StandardTrajectoryGenerator::hasMoreTwists()) {
       samples_.push_back(StandardTrajectoryGenerator::nextTwist());
     }
-    // A uniform 0..0.65 grid first reaches the walking range at 0.26.
-    // Near obstacles the critic caps translation at exactly 0.26, leaving
-    // only one walking radius. Include the gait boundary and intermediate
-    // radii while retaining the original samples and all collision checks.
+    // Sample the walking minimum and the soft proximity limit explicitly.
+    // A coarse velocity grid can otherwise skip the 0.40 m/s passing gait.
+    // All samples retain the same collision/braking and user speed limits.
     auto k = kinematics_handler_->getKinematics();
     if (std::abs(k.getMinY()) > 1.e-5 || std::abs(k.getMaxY()) > 1.e-5) {return;}
     const double low = dwb_plugins::projectVelocity(current.x, k.getAccX(),
@@ -71,11 +71,11 @@ public:
           nav_2d_msgs::msg::Twist2D v; v.x=x; v.theta=theta; samples_.push_back(v);
         }
       };
-    for (double x : {minimum_, minimum_ + 0.02, minimum_ + 0.04}) {
+    for (double x : {minimum_, minimum_ + 0.02, minimum_ + 0.04, caution_min_linear}) {
       if (x < low - 1.e-5 || x > high + 1.e-5 ||
         (k.getMaxSpeedXY() >= 0.0 && x > k.getMaxSpeedXY() + 1.e-5)) {continue;}
-      for (double theta : {-.65, -.52, -.39, -.26, -.13, -.08, -.04,
-                          0., .04, .08, .13, .26, .39, .52, .65}) {
+      for (double theta : {-caution_min_angular, -.56, -.42, -.28, -.14, -.08, -.04,
+                          0., .04, .08, .14, .28, .42, .56, caution_min_angular}) {
         append(x, theta);
       }
     }
@@ -100,9 +100,9 @@ public:
       }
     }
     // A tight turn can pass the braking check only near the gait minimum.
-    // The uniform grid can skip that boundary, even when it samples .65.
+    // The uniform grid can skip that boundary even with a larger yaw sample.
     const double minimum_turn = k.getMinSpeedTheta();
-    const double caution_turn = std::min(.65, k.getMaxTheta());
+    const double caution_turn = std::min(caution_min_angular, k.getMaxTheta());
     if (low <= 1.e-5 && high >= -1.e-5 && caution_turn > 0. && minimum_turn <= caution_turn)
     {
       append(0., -caution_turn);

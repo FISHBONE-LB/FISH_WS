@@ -46,6 +46,9 @@ class World(Node):
         self.x = self.y = self.yaw = 0.
         self.command = Twist()
         self.scan_enabled = True
+        self.rear_scan_enabled = True
+        self.rear_floor_enabled = False
+        self.rear_floor_corrupt = False
         self.scan_extra = []
         self.yaw_gait_deadband = 0.
         self.unexecuted_yaw_direction = 0.
@@ -56,8 +59,8 @@ class World(Node):
         self.odom = self.create_publisher(Odometry, '/odom', 1)
         self.scan = self.create_publisher(LaserScan, '/scan_safety', qos_profile_sensor_data)
         self.raw_cloud = self.create_publisher(PointCloud2, '/livox/lidar', qos_profile_sensor_data)
-        self.memory = self.create_publisher(
-            PointCloud2, '/safety/remembered_obstacles', qos_profile_sensor_data)
+        self.memory = (None if '--no-memory' in sys.argv else self.create_publisher(
+            PointCloud2, '/safety/remembered_obstacles', qos_profile_sensor_data))
         self.map = self.create_publisher(OccupancyGrid, '/test/fluency_map',
                                         QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.create_subscription(Twist, '/cmd_vel_guarded', self.on_command, qos_profile_sensor_data)
@@ -141,8 +144,9 @@ class World(Node):
             self.raw_cloud.publish(create_cloud_xyz32(
                 Header(stamp=stamp, frame_id='livox_frame'),
                 [(2., 0., 0.), (2., .05, .10), (2., -.05, -.10)]))
-            self.memory.publish(create_cloud_xyz32(
-                Header(stamp=stamp, frame_id='odom_lio'), []))
+            if self.memory is not None:
+                self.memory.publish(create_cloud_xyz32(
+                    Header(stamp=stamp, frame_id='odom_lio'), []))
             if not self.scan_enabled:
                 return
             scan = LaserScan()
@@ -161,10 +165,21 @@ class World(Node):
                     'Synthetic body intersects a wall', self.x, self.y, self.yaw)
                 indices = np.rint((np.arctan2(by, bx) + math.pi) / scan.angle_increment).astype(int)
                 np.minimum.at(ranges, np.clip(indices, 0, 1440), np.hypot(bx, by))
+            if not self.rear_scan_enabled:
+                angles=scan.angle_min+np.arange(len(ranges))*scan.angle_increment
+                ranges[np.cos(angles)<-math.cos(.75)]=np.nan
             scan.ranges = ranges.tolist()
             for x, y in self.scan_extra:
                 i = int(round((math.atan2(y, x) + math.pi) / scan.angle_increment))
                 scan.ranges[i] = min(scan.ranges[i], math.hypot(x, y))
+            floor = np.full(len(ranges), np.nan)
+            if self.rear_floor_enabled:
+                angles = scan.angle_min + np.arange(len(ranges))*scan.angle_increment
+                # Synthetic measured floor endpoints in the same scan. Do not
+                # encode unknown (NaN) or occupied bins as observed floor.
+                floor[(np.cos(angles)<-math.cos(.75)) & np.isposinf(ranges)] = (
+                    2.0 if self.rear_floor_corrupt else -2.0)
+            scan.intensities = floor.tolist()
             self.scan.publish(scan)
 
     def until(self, predicate, timeout=10.):
@@ -206,6 +221,136 @@ class World(Node):
         return handle.get_result_async()
 
 
+def check_smooth_caution(world, log_dir):
+    """Enter a measured narrow passage from cruise without a clipped speed step."""
+    world.corridor(.50,yaw=0.)
+    world.x=-1.4;world.publish_map();world.wait(.5)
+    first=len(world.history);started=time.monotonic();result=world.follow(target=2.2)
+    world.until(result.done,22.)
+    assert result.result().status==4,('smooth entry arrival',world.x,world.y,world.yaw)
+    rows=np.asarray(world.history[first:])
+    approach=rows[(rows[:,1]>-.9)&(rows[:,1]<.9)]
+    assert max(approach[:,4])>.70,('must begin with established cruise',max(approach[:,4]))
+    peak=int(np.argmax(approach[:,4]));fall=approach[peak:]
+    assert min(fall[:,4])>=.38,('entry pause or creep',min(fall[:,4]))
+    # Ignore callback-scale timestamp jitter: bound the observed 100 ms
+    # window, and verify the complete 0.70 -> 0.45 transition takes time.
+    drops=[]
+    for row in fall:
+        old=fall[(fall[:,0]<=row[0]-.10)&(fall[:,0]>=row[0]-.16)]
+        if len(old):drops.append((old[-1,4]-row[4])/(row[0]-old[-1,0]))
+    high=fall[fall[:,4]>=.70][-1,0]
+    low=fall[(fall[:,0]>high)&(fall[:,4]<=.45)][0,0]
+    assert low-high>=.35,('abrupt soft slowdown',low-high)
+    assert max(drops)<=1.0,('soft deceleration too sharp',max(drops))
+    metric=dict(transition_070_to_045_s=low-high,max_100ms_deceleration_mps2=max(drops),
+                minimum_entry_mps=float(min(fall[:,4])),arrival_s=time.monotonic()-started)
+    (log_dir/'smooth_caution.json').write_text(json.dumps(metric,indent=2)+'\n')
+    print('PASS smooth passage entry: '+json.dumps(metric),flush=True)
+
+
+def check_local_trap(world, log_dir, observed_floor=False):
+    """Rear goal from a narrow entrance: straight retreat opens a safe pivot."""
+    world.corridor(.50,yaw=0.)
+    world.x=1.0
+    if not observed_floor:
+        world.points=np.vstack((world.points,[[-1.7,y] for y in np.arange(-2.,2.01,.025)]))
+    world.publish_map();world.wait(.5)
+    world.rear_scan_enabled=False;world.wait(.3)
+    started=time.monotonic();first=len(world.history)
+    result=world.follow(target=-.8)
+    world.wait(.5)
+    assert abs(world.x-1.)<.005,('unobserved rear must hold, not drive deeper',world.x)
+    assert abs(world.command.linear.x)<1.e-6
+    world.rear_scan_enabled=True
+    if observed_floor:
+        world.rear_floor_enabled=True
+        world.rear_floor_corrupt=True
+        world.wait(.3)
+        assert abs(world.x-1.)<.005, 'Malformed floor metadata must not authorize retreat'
+        world.rear_floor_corrupt=False
+    world.until(lambda:world.command.linear.x<-.15,4.)
+    # Loss of rear visibility must stop a reverse even though all front
+    # sensors remain fresh. Infinity/unseen rear space is not clearance.
+    world.rear_scan_enabled=False;lost=time.monotonic()
+    world.rear_floor_enabled=False
+    world.until(lambda:abs(world.command.linear.x)<1.e-6,.35)
+    lost_latency=time.monotonic()-lost
+    world.wait(.12);world.rear_scan_enabled=True
+    world.rear_floor_enabled=observed_floor
+    world.until(lambda:world.command.linear.x<-.15,1.5)
+    # A new rear intrusion must stop immediately; it is never cleared for
+    # recovery. The synthetic body/wall collision check remains independent.
+    world.scan_extra=[(-world.rear+.01,0.)];blocked=time.monotonic()
+    world.until(lambda:abs(world.command.linear.x)<1.e-6,.25)
+    blocked_latency=time.monotonic()-blocked
+    world.wait(.12);world.scan_extra=[]
+    world.until(result.done,30.)
+    assert result.result().status==4,('local trap arrival',world.x,world.y,world.yaw)
+    rows=world.history[first:]
+    pivot=next(r for r in rows if abs(r[5])>.30 and abs(r[4])<.05)
+    retreat=1.-pivot[1]
+    assert .3<retreat<=.85,('bounded retreat before pivot',retreat)
+    assert min(r[4] for r in rows)>=-.24001
+    assert any(m['mode']=='turn_retreat' for m in world.modes)
+    metrics=dict(retreat_m=retreat,rear_visibility_stop_s=lost_latency,
+                 rear_intrusion_stop_s=blocked_latency,arrival_s=time.monotonic()-started)
+    metrics['observed_floor']=observed_floor
+    (log_dir/'local_trap.json').write_text(json.dumps(metrics,indent=2)+'\n')
+    print('PASS narrow trap: measured retreat, pivot, original goal; '+json.dumps(metrics),flush=True)
+
+
+def check_multistage_turn(world, log_dir):
+    """No rear observations: leave a short narrow throat before turning back."""
+    world.wait(.35)
+    world.x=world.y=world.yaw=0.
+    world.points=np.array([(x,y) for x in np.arange(-.30,.351,.02) for y in (-.26,.26)])
+    world.publish_map();world.wait(.5)
+    first=len(world.history);started=time.monotonic()
+    result=world.follow(target=-.8)
+    world.until(result.done,32.)
+    assert result.result().status==4, ('multistage arrival',world.x,world.y,world.yaw)
+    rows=world.history[first:]
+    assert any(m['mode']=='turn_sequence' for m in world.modes), 'Fixture must exercise staged recovery'
+    assert min(r[4] for r in rows)>=-1.e-6, 'Never reverse into unobserved space'
+    pivot=next(i for i,r in enumerate(rows) if abs(r[5])>.3 and abs(r[4])<.05)
+    forward=[r for r in rows[:pivot] if r[4]>.15]
+    assert forward and max(r[1] for r in rows)<.90
+    walking=[r for r in rows[:pivot] if forward[0][0]+.3<r[0]<forward[-1][0]-.1]
+    pauses=sum(abs(r[4])<.05 for r in walking)
+    assert pauses==0, ('Unnecessary stops between committed walking stages',pauses)
+    metrics=dict(arrival_s=time.monotonic()-started,forward_excursion_m=max(r[1] for r in rows),
+                 walking_stage_zero_samples=pauses)
+    (log_dir/'multistage_turn.json').write_text(json.dumps(metrics,indent=2)+'\n')
+    print('PASS bounded multistage turn: '+json.dumps(metrics),flush=True)
+
+
+def check_corridor_fluency(world, log_dir):
+    metrics = []
+    for width in (.70, .60, .50):
+        world.corridor(width, yaw=.05)
+        world.y = .02
+        # Millimetre-scale uneven walls and non-centred entry; collision
+        # assertions use these actual walls independently of the costmap.
+        world.points[:, 1] += .005*np.sin(world.points[:, 0]*31.)
+        world.publish_map()
+        world.wait(.5)
+        started = time.monotonic()
+        result = world.follow()
+        world.until(result.done, 25.)
+        assert result.result().status == 4, ('narrow arrival', width, world.x)
+        rows = [r for r in world.history if r[0] >= started and 1.0 <= r[1] <= 1.7]
+        assert len(rows) >= 30, ('narrow samples', width, len(rows))
+        speeds = [r[4] for r in rows]
+        assert min(speeds) >= .35, ('narrow stop or excess caution', width, min(speeds))
+        assert float(np.mean(speeds)) >= .38, ('half-speed passing gait',width,float(np.mean(speeds)))
+        metric = dict(width_m=width, mean_mps=float(np.mean(speeds)),
+                      minimum_mps=min(speeds), pauses=sum(v<.05 for v in speeds))
+        metrics.append(metric)
+        print('PASS uneven narrow corridor: '+json.dumps(metric), flush=True)
+    (log_dir/'corridor_fluency.json').write_text(json.dumps(metrics, indent=2)+'\n')
+
+
 def check_turn_continuity(world, log_dir):
     """Use production LIO tuning and a physical pure-yaw deadband."""
     metrics = {}
@@ -219,9 +364,12 @@ def check_turn_continuity(world, log_dir):
         handover = time.monotonic()-started
         world.until(result.done, 15.)
         assert result.result().status == 4, ('turn goal', yaw, world.x, world.y)
-        metrics['left' if yaw < 0. else 'right'] = {'walking_after_seconds': handover}
-        print('PASS yaw deadband %.2f: initial %.2f rad, walking after %.3f s, arrival' %
-              (world.yaw_gait_deadband, yaw, handover), flush=True)
+        peak = max(abs(r[5]) for r in world.history if r[0] >= started)
+        assert 1.40 < peak <= 1.55001, ('open turn peak', yaw, peak)
+        metrics['left' if yaw < 0. else 'right'] = {
+            'walking_after_seconds': handover, 'peak_yaw_rate': peak}
+        print('PASS yaw deadband %.2f: initial %.2f rad, peak %.3f rad/s, walking after %.3f s, arrival' %
+              (world.yaw_gait_deadband, yaw, peak, handover), flush=True)
     world.yaw_gait_deadband = 0.
     world.corridor(8.,yaw=-.90)
     world.unexecuted_yaw_direction=1.
@@ -284,7 +432,9 @@ def check_turn_continuity(world, log_dir):
 def main():
     root = Path(__file__).resolve().parents[4]
     nav_share = Path(get_package_share_directory('go2_navigation'))
+    from go2_navigation.terrain_profiles import apply_lio_speed_limits, lio_dwb_tuning
     config = yaml.safe_load((nav_share / 'config/nav2_params.yaml').read_text())
+    apply_lio_speed_limits(config)
     config['controller_server']['ros__parameters']['controller_plugins'] = ['FollowPath']
     local = config['local_costmap']['local_costmap']['ros__parameters']
     point_planning = all(x == 0. and y == 0. for x, y in yaml.safe_load(local['footprint']))
@@ -292,11 +442,13 @@ def main():
     local['test_layer'] = {'plugin': 'nav2_costmap_2d::StaticLayer',
                            'map_topic': '/test/fluency_map', 'map_subscribe_transient_local': True,
                            'subscribe_to_updates': False, 'track_unknown_space': False}
+    config['controller_server']['ros__parameters']['FollowPath'].update(lio_dwb_tuning())
     config['controller_server']['ros__parameters']['FollowPath']['debug_trajectory_details'] = True
     config['controller_server']['ros__parameters']['failure_tolerance'] = 2.5
     front, rear, width = configured_protection()
     config['controller_server']['ros__parameters']['FollowPath'].update({
         'execution_safety.enabled': True,
+        'execution_safety.memory_required': '--no-memory' not in sys.argv,
         'execution_safety.body_front': front,
         'execution_safety.body_rear': rear,
         'execution_safety.body_half_width': width,
@@ -305,9 +457,9 @@ def main():
         # exercising the narrower, physically impassable corridor below.
         'corridor_max_width': .55,
     })
-    if '--turn-continuity' in sys.argv:
-        from go2_navigation.terrain_profiles import lio_dwb_tuning
-        config['controller_server']['ros__parameters']['FollowPath'].update(lio_dwb_tuning())
+    if any(flag in sys.argv for flag in ('--turn-continuity','--corridor-fluency','--local-trap','--smooth-caution','--observed-rear','--multistage-turn')):
+        config['controller_server']['ros__parameters']['FollowPath'].update(
+            corridor_max_width=.70, debug_trajectory_details=False)
     log_dir = root / 'reports' / ('navigation_fluency_' + time.strftime('%Y%m%d_%H%M%S'))
     log_dir.mkdir(parents=True, exist_ok=False)
     children, logs = [], []
@@ -340,8 +492,23 @@ def main():
                 world.lifecycle(name, Transition.TRANSITION_ACTIVATE)
             world.until(world.action.server_is_ready)
             world.wait(.5)
+            if '--multistage-turn' in sys.argv:
+                check_multistage_turn(world,log_dir)
+                return
+            if '--observed-rear' in sys.argv:
+                check_local_trap(world,log_dir,observed_floor=True)
+                return
+            if '--smooth-caution' in sys.argv:
+                check_smooth_caution(world,log_dir)
+                return
+            if '--local-trap' in sys.argv:
+                check_local_trap(world, log_dir)
+                return
             if '--turn-continuity' in sys.argv:
                 check_turn_continuity(world, log_dir)
+                return
+            if '--corridor-fluency' in sys.argv:
+                check_corridor_fluency(world, log_dir)
                 return
             start = time.monotonic()
             result = world.follow()
@@ -385,9 +552,11 @@ def main():
             assert len(open_rows) >= 40
             assert all(r[4] >= .20 for r in open_rows), ('open cruise stop', min(r[4] for r in open_rows))
             open_mean = float(np.mean([r[4] for r in open_rows]))
-            assert open_mean >= .45, ('unnecessary open-space slowdown', open_mean)
-            print('PASS open straight cruise: %d replans at 5 Hz, mean %.3f m/s, no stop/creep' %
-                  (open_replans, open_mean), flush=True)
+            peak = max(r[4] for r in open_rows)
+            assert .80 < peak <= .90001, ('open cruise peak', peak)
+            assert open_mean >= .75, ('unnecessary open-space slowdown', open_mean)
+            print('PASS open straight cruise: %d replans at 5 Hz, mean %.3f m/s, peak %.3f m/s, no stop/creep' %
+                  (open_replans, open_mean, peak), flush=True)
 
             # User clearance is measured from the body EDGE, not its centre.
             world.corridor(2.*(world.half_width+.50),yaw=0.)
@@ -413,7 +582,11 @@ def main():
                 assert not result.done() and abs(world.yaw - 1.80) < .01
                 first_mode = len(world.modes)
                 world.publish_map()
-                world.until(lambda: world.command.angular.z < -.14, 2.)
+                # Commands and throttled diagnostics arrive on independent
+                # subscriptions. Wait for both instead of assuming ordering.
+                world.until(lambda: world.command.angular.z < -.14 and any(
+                    m['mode'] == 'path_align' and m['command'][1] < 0.
+                    for m in world.modes[first_mode:]), 2.)
                 assert any(m['mode'] == 'path_align' and m['command'][1] < 0.
                            for m in world.modes[first_mode:]), world.modes[first_mode:]
                 world.until(result.done, 20.)

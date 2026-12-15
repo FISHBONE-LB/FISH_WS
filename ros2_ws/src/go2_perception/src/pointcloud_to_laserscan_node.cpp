@@ -93,6 +93,7 @@ PointCloudToLaserScanNode::PointCloudToLaserScanNode(const rclcpp::NodeOptions &
   inf_epsilon_ = this->declare_parameter("inf_epsilon", 1.0);
   use_inf_ = this->declare_parameter("use_inf", true);
   ground_filter_enabled_ = this->declare_parameter("ground_filter_enabled", false);
+  confirm_low_returns_ = declare_parameter("confirm_low_returns", false);
   require_ground_for_scan_ = this->declare_parameter("require_ground_for_scan", false);
   observed_free_space_only_ = this->declare_parameter("observed_free_space_only", false);
   height_in_intensities_ = this->declare_parameter("height_in_intensities", false);
@@ -139,6 +140,7 @@ PointCloudToLaserScanNode::PointCloudToLaserScanNode(const rclcpp::NodeOptions &
     "obstacle_points", qos);
   ground_plane_pub_=create_publisher<geometry_msgs::msg::PoseStamped>("ground_plane",qos);
   const auto scan_mirror = declare_parameter<std::string>("scan_mirror_topic", "");
+  observed_clearance_in_intensities_=declare_parameter<bool>("observed_clearance_in_intensities",false);
   const auto obstacle_mirror = declare_parameter<std::string>("obstacle_mirror_topic", "");
   const auto ground_mirror = declare_parameter<std::string>("ground_mirror_topic", "");
   if (!scan_mirror.empty()) {
@@ -209,7 +211,8 @@ void PointCloudToLaserScanNode::cloudCallback(
   // determine amount of rays to create
   uint32_t ranges_size = std::ceil(
     (scan_msg->angle_max - scan_msg->angle_min) / scan_msg->angle_increment);
-  if (height_in_intensities_) {
+  std::vector<float> ground_ranges(ranges_size,std::numeric_limits<float>::quiet_NaN());
+  if (height_in_intensities_ || observed_clearance_in_intensities_) {
     // Internal Go2 scans carry the nearest actual endpoint's measured
     // height above fitted ground. Generated bridge/spread rays stay NaN.
     scan_msg->intensities.assign(ranges_size,std::numeric_limits<float>::quiet_NaN());
@@ -241,6 +244,9 @@ void PointCloudToLaserScanNode::cloudCallback(
 
   const double cloud_stamp = rclcpp::Time(cloud_msg->header.stamp).seconds();
   Eigen::Matrix3d scan_from_body=Eigen::Matrix3d::Identity();
+  Eigen::Matrix3d world_from_body=Eigen::Matrix3d::Identity();
+  Eigen::Vector3d world_body_origin=Eigen::Vector3d::Zero();
+  bool exact_ground_pose=false;
   bool have_scan_attitude=!level_scan_;
   bool have_ground = false;
   bool ground_observation_supported = !ground_filter_enabled_;
@@ -279,6 +285,8 @@ void PointCloudToLaserScanNode::cloudCallback(
           relative_q.normalized().toRotationMatrix();
         const Eigen::Vector3d translation=world_q.normalized()*Eigen::Vector3d(rt.x,rt.y,rt.z)+
           Eigen::Vector3d(ot.x,ot.y,ot.z);
+        world_from_body=rotation;world_body_origin=translation;
+        exact_ground_pose=best_age<=.02;
         if (level_scan_) {
           scan_from_body=planar_from_body(rotation);
           have_scan_attitude=true;
@@ -353,10 +361,22 @@ void PointCloudToLaserScanNode::cloudCallback(
   const bool collect_obstacles = obstacle_points_pub_->get_subscription_count() > 0 ||
     (obstacle_mirror_ && obstacle_mirror_->get_subscription_count() > 0);
   std::vector<std::array<float, 3>> observed_obstacles;
+  std::vector<bool> keep_low;
+  if (confirm_low_returns_) {
+    keep_low=low_returns_.keep(points,ground,ground_clearance_,cloud_stamp,
+      world_from_body,world_body_origin,exact_ground_pose && ground_observation_supported,
+      get_clock()->now().seconds()-cloud_stamp);
+    const auto pending=std::count(keep_low.begin(),keep_low.end(),false);
+    RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),5000,
+      "L1 low-return confirmation: %zu pending isolated points (unknown, not free)",
+      static_cast<std::size_t>(pending));
+  }
+  std::vector<bool> uncertain_bins(ranges_size,false);
+  std::size_t point_index=0;
   if (collect_obstacles && !unclassified) {observed_obstacles.reserve(cloud_msg->width);}
   for (sensor_msgs::PointCloud2ConstIterator<float> iter_x(*cloud_msg, "x"),
     iter_y(*cloud_msg, "y"), iter_z(*cloud_msg, "z");
-    !withhold_scan && iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z)
+    !withhold_scan && iter_x != iter_x.end(); ++iter_x, ++iter_y, ++iter_z, ++point_index)
   {
     if (std::isnan(*iter_x) || std::isnan(*iter_y) || std::isnan(*iter_z)) {
       RCLCPP_DEBUG(
@@ -413,11 +433,22 @@ void PointCloudToLaserScanNode::cloudCallback(
     const auto index = static_cast<std::size_t>(
       (angle - scan_msg->angle_min) / scan_msg->angle_increment);
     if (index < scan_msg->ranges.size()) {
+      if (point_index<keep_low.size() && !keep_low[point_index]) {
+        uncertain_bins[index]=true;
+        continue;
+      }
       double point_height = std::numeric_limits<double>::quiet_NaN();
       if (ground_filter_enabled_ && have_ground) {
         const double height = ground_.height(Eigen::Vector3d(*iter_x, *iter_y, *iter_z));
         point_height = height;
         if (height < ground_clearance_) {
+          // Record an actual floor endpoint distance, never infinity or an
+          // extrapolated plane. Nearest measured floor is the conservative
+          // visibility bound for this angular bin. Obstacles veto it below.
+          if (observed_clearance_in_intensities_ && ground_observation_supported && std::abs(height)<=.025 &&
+            (!std::isfinite(ground_ranges[index]) || range<ground_ranges[index])) {
+            ground_ranges[index]=range;
+          }
           if (height>=-.08 && ground_observation_supported && observed_free_space_only_ &&
             std::isnan(scan_msg->ranges[index])) {
             scan_msg->ranges[index] = std::numeric_limits<float>::infinity();
@@ -439,8 +470,23 @@ void PointCloudToLaserScanNode::cloudCallback(
     }
   }
 
+  // An unconfirmed low return cannot authorize travel/clearing along its ray,
+  // even if another floor endpoint in the same angular bin was seen earlier.
+  for (std::size_t i=0;i<uncertain_bins.size();++i) {
+    if (!uncertain_bins[i]) {continue;}
+    ground_ranges[i]=std::numeric_limits<float>::quiet_NaN();
+    if (std::isinf(scan_msg->ranges[i])) {
+      scan_msg->ranges[i]=std::numeric_limits<float>::quiet_NaN();
+    }
+  }
+
   // Persistent geometry must use genuine filtered endpoints, never the
   // artificial angular fill/spread below. Preserve XYZ and the sensor stamp.
+  if (confirm_low_returns_) {
+    front_history_.filter(observed_obstacles, ground, ground_clearance_, cloud_stamp,
+      world_from_body, world_body_origin, exact_ground_pose && ground_observation_supported,
+      get_clock()->now().seconds() - cloud_stamp);
+  }
   if (collect_obstacles) {
     sensor_msgs::msg::PointCloud2 observations;
     observations.header = cloud_msg->header;
@@ -549,6 +595,21 @@ void PointCloudToLaserScanNode::cloudCallback(
     }
   }
 
+  if (observed_clearance_in_intensities_) {
+    // Internal scan metadata: finite obstacle -> measured height (existing
+    // contract); +inf free ray -> negative measured floor distance. NaN means
+    // unknown. Embedding both in one acquisition avoids cross-topic ordering
+    // briefly revoking rear visibility and repeatedly stopping the gait.
+    for (std::size_t i=0;i<ground_ranges.size();++i) {
+      if (!std::isfinite(ground_ranges[i]) || !std::isinf(scan_msg->ranges[i]) ||
+        scan_msg->ranges[i]<0.) {continue;}
+      bool occluded=false;
+      for (std::size_t j=i>2?i-2:0;j<std::min(i+3,scan_msg->ranges.size());++j) {
+        if (is_obstacle_range(scan_msg->ranges[j])) {occluded=true;break;}
+      }
+      if (!occluded) {scan_msg->intensities[i]=-ground_ranges[i];}
+    }
+  }
   if (scan_mirror_) {
     scan_mirror_->publish(*scan_msg);
   }

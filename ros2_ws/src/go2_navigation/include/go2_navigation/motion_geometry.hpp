@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <iterator>
 #include <vector>
 
 namespace go2_navigation
@@ -15,10 +16,88 @@ struct ObstaclePoint
   double x, y, radius{0.0};
 };
 
+// Reverse recovery needs measured rear visibility, not an empty obstacle list.
+// Five rear sectors must each have two finite returns beyond the swept box.
+// Infinite scan ranges do not encode the observed distance and are not proof.
+inline bool reverse_space_observed(
+  const std::vector<ObstaclePoint> & points, double half_length, double half_width,
+  double distance)
+{
+  int coverage[5] = {0,0,0,0,0};
+  for (const auto & p:points) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || p.x >= 0.) {continue;}
+    const double angle=std::atan2(p.y,-p.x);
+    if (std::abs(angle)>.75) {continue;}
+    const double required=std::min((half_length+distance+.03)/std::cos(angle),
+      (half_width+.03)/std::max(1.e-6,std::abs(std::sin(angle))));
+    if (std::hypot(p.x,p.y)<required) {continue;}
+    const int bin=std::min(4,static_cast<int>((angle+.75)/.30));
+    ++coverage[bin];
+  }
+  return std::all_of(std::begin(coverage),std::end(coverage),[](int n){return n>=2;});
+}
+
 struct MotionLimits
 {
-  double linear{0.80}, angular{1.4};
+  double linear{0.90}, angular{1.55};
 };
+
+inline MotionLimits continuous_walking_command(
+  double speed, double yaw, double previous_speed, double previous_yaw, double dt,
+  double minimum = .22)
+{
+  // A preference for established walking only. Never delay a requested stop,
+  // goal-approach creep, reverse, or transition to a pure pivot.
+  if (speed < minimum || previous_speed < minimum || dt <= 0. || dt > .15) {
+    return {speed,yaw};
+  }
+  return {std::clamp(speed,previous_speed-.85*dt,previous_speed+.85*dt),
+    std::clamp(yaw,previous_yaw-.8*dt,previous_yaw+.8*dt)};
+}
+
+// On an established walk ease into higher speeds and let small steering
+// corrections decay. A bend must not inherit the previous bend's yaw.
+inline MotionLimits tracking_preference(
+  double speed, double yaw, double last_speed, double last_yaw, double dt, double minimum)
+{
+  if (speed < minimum || last_speed < minimum || dt <= 0. || dt > .15) {
+    return {speed, yaw};
+  }
+  const auto ramp = continuous_walking_command(speed, yaw, last_speed, last_yaw, dt, minimum);
+  const double forward = std::min(ramp.linear, last_speed + .60 * dt);
+  const double desired = yaw * (forward / speed);
+  if (std::abs(yaw) < .08 && std::abs(last_yaw) < .08) {
+    const double alpha = dt / (.10 + dt);
+    const double steering = last_yaw + alpha * (desired - last_yaw);
+    return {forward, std::abs(steering) < .015 ? 0. : steering};
+  }
+  // Limit lag to preserve the requested curvature in a tight bend.
+  return {forward, std::clamp(ramp.angular, desired - .10, desired + .10)};
+}
+
+// Apply the same established-gait preference on short detour arcs as on DWB
+// paths. A slower target must take effect immediately. Never carry the old
+// steering direction through an inflection or into a straight segment.
+inline MotionLimits short_arc_preference(
+  double speed, double yaw, double last_forward, double last_yaw, double dt, double minimum)
+{
+  const auto ramp = continuous_walking_command(speed, yaw, last_forward, last_yaw, dt, minimum);
+  if (speed < minimum || last_forward < minimum || dt <= 0. || dt > .15) {
+    return {speed, yaw};
+  }
+  const double forward = std::min(speed, ramp.linear);
+  // Preserve curvature through an S bend. A long yaw ramp at walking
+  // speed otherwise carries the nose toward the outside post.
+  const double desired = yaw * (forward / speed);
+  const double lower = std::max(0., std::abs(desired) - .06);
+  const double steering = std::clamp(ramp.angular * std::copysign(1., desired),
+    lower, std::abs(desired));
+  return {forward, std::copysign(steering, desired)};
+}
+
+// Keep the original close-range limits. Collision/braking checks may still stop.
+constexpr double caution_min_linear = 0.40;
+constexpr double caution_min_angular = 0.70;
 
 // Same soft clearance policy as the final scan gate. Applying these bounds
 // before DWB scoring keeps an angular cap from turning a valid walking sample
@@ -40,8 +119,65 @@ inline MotionLimits clearance_limits(
   }
   const double blend = std::clamp(
     (clearance - (pure_turn ? 0.06 : 0.10)) / (pure_turn ? 0.14 : 0.25), 0.0, 1.0);
-  return {0.26 + 0.54 * blend, 0.65 + 0.75 * blend};
+  // Extend the original curve only after reaching the old cruising limits.
+  const double open = std::clamp((clearance - (pure_turn ? 0.20 : 0.35)) / 0.20, 0.0, 1.0);
+  return {caution_min_linear * (1. + blend) + 0.10 * open,
+    caution_min_angular * (1. + blend) + 0.15 * open};
 }
+
+// Preview only soft caution along the measured motion. This is never proof
+// of free space: the exact emitted arc still needs full collision checks.
+inline MotionLimits anticipated_clearance_limits(
+  const std::vector<ObstaclePoint> & points,double half_length,double half_width,
+  double vx,double vy,double wz,bool pure_turn=false)
+{
+  auto limits=clearance_limits(points,half_length,half_width,pure_turn);
+  if (pure_turn || vx<.10 || !std::isfinite(vx+vy+wz)) {return limits;}
+  std::vector<ObstaclePoint> future;future.reserve(points.size());
+  for (const double t:{.20,.40,.60}) {
+    const double angle=wz*t,c=std::cos(angle),s=std::sin(angle);
+    const double dx=std::abs(wz)<1.e-6 ? vx*t : (vx*s-vy*(1.-c))/wz;
+    const double dy=std::abs(wz)<1.e-6 ? vy*t : (vx*(1.-c)+vy*s)/wz;
+    future.clear();
+    for (const auto & p:points) {
+      const double x=p.x-dx,y=p.y-dy;
+      future.push_back({c*x+s*y,-s*x+c*y,p.radius});
+    }
+    const auto next=clearance_limits(future,half_length,half_width);
+    limits.linear=std::min(limits.linear,next.linear);
+    limits.angular=std::min(limits.angular,next.angular);
+  }
+  return limits;
+}
+
+// Smooth the preference envelope, never a collision/stop decision. Starting,
+// stale feedback and clock jumps reset it instead of replaying old limits.
+class SmoothCautionLimits
+{
+public:
+  MotionLimits update(MotionLimits target,double now,double speed,double yaw,bool ready=true)
+  {
+    const double dt=now-last_time_;
+    if (!ready || !std::isfinite(speed+yaw+now) ||
+      (std::abs(speed)<.10 && std::abs(yaw)<.20) || dt<=0. || dt>.15) {
+      value_=target;
+    } else {
+      const auto axis=[dt](double wanted,double previous,double measured,double fall,double rise) {
+          if (wanted<previous) {
+            return std::max(wanted,std::min(previous,std::max(wanted,std::abs(measured)))-fall*dt);
+          }
+          return std::min(wanted,previous+rise*dt);
+        };
+      value_={axis(target.linear,value_.linear,speed,.60,.45),
+        axis(target.angular,value_.angular,yaw,1.20,.80)};
+    }
+    last_time_=now;
+    return value_;
+  }
+private:
+  MotionLimits value_;
+  double last_time_{-1.e30};
+};
 
 // Prefer an ordinary cruise speed where measured clearance permits it, or a
 // stable passing gait in a tight gap instead of an unnecessary pure pivot.
@@ -152,8 +288,15 @@ inline Corridor detect_path_corridor(
 
 inline double corridor_center_yaw(const Corridor & corridor, double speed, double lookahead)
 {
-  const double center = corridor.center();
-  const double y = std::sin(corridor.heading) * lookahead + std::cos(corridor.heading) * center;
+  // Ignore centimetre-scale wall quantization in the steering preference only.
+  // The unmodified points still determine every footprint/collision check.
+  const auto deadband = [](double value, double band) {
+      return std::copysign(std::max(0., std::abs(value) - band), value);
+    };
+  const double center = deadband(corridor.center(), .015);
+  const double heading = deadband(corridor.heading, .025);
+  lookahead = std::max(.65, lookahead);
+  const double y = std::sin(heading) * lookahead + std::cos(heading) * center;
   return std::clamp(2.0 * speed * y / (lookahead * lookahead + center * center), -0.30, 0.30);
 }
 

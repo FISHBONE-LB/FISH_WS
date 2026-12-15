@@ -5,6 +5,7 @@ from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 import json
 import math
+import signal
 import time
 
 import numpy as np
@@ -14,6 +15,7 @@ from nav_msgs.msg import Odometry
 from rclpy.executors import ExternalShutdownException
 from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
+from rclpy.signals import SignalHandlerOptions
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, PointField
@@ -21,7 +23,8 @@ from sensor_msgs_py.point_cloud2 import create_cloud
 from std_msgs.msg import Bool, Header, String
 from unitree_go.msg import SportModeState
 
-from .unitree_cloud import ROTATION, TRANSLATION, decode_cloud, factory_transform_error
+from .unitree_cloud import (ROTATION, TRANSLATION, decode_cloud, factory_transform_error,
+                            l1_housing_returns)
 
 
 NANOSECONDS = 1_000_000_000
@@ -127,7 +130,12 @@ def interpolate_poses(stamps, positions, orientations, query):
 
 
 def scan_geometry(raw, body):
-    """Keep factory-filtered returns and validated raw returns ahead of the body."""
+    """Keep factory returns plus validated front and rear observations.
+
+    Factory body filtering removes much of the rear low-height surface. Keep
+    actual rear endpoints outside the chassis for the downstream measured
+    ground/obstacle classifier; never manufacture free rays from missing data.
+    """
     raw_points, raw_keys = raw
     body_points, body_keys = body
     if factory_transform_error(raw, body) > .005:
@@ -137,12 +145,22 @@ def scan_geometry(raw, body):
             (raw_body[:, 0] >= .40) & (raw_body[:, 0] <= .85) &
             (np.abs(raw_body[:, 1]) <= .85) &
             (raw_body[:, 2] >= -.18) & (raw_body[:, 2] <= .80))
-    close_points, close_keys = raw_body[near], raw_keys[near]
+    rear = (np.isfinite(raw_body).all(axis=1) & (raw_body[:, 0] < -.45) &
+            (np.linalg.norm(raw_body[:, :2], axis=1) <= 3.) &
+            (raw_body[:, 2] >= -1.5) & (raw_body[:, 2] <= .5))
+    close_points, close_keys = raw_body[near | rear], raw_keys[near | rear]
     extra = ~np.isin(close_keys, body_keys)
     good = np.isfinite(body_points).all(axis=1) & (
         np.linalg.norm(body_points - TRANSLATION, axis=1) > .01)
     points = np.concatenate((body_points[good], close_points[extra]))
     keys = np.concatenate((body_keys[good], close_keys[extra]))
+    # Factory body filtering and raw supplements must share the same small
+    # physical housing exclusion. Do this before motion compensation, while
+    # points still have their acquisition-relative coordinates. Keep raw
+    # clearing segments untouched: housing hits still act as occluders there.
+    raw_from_body=(points-TRANSLATION)@ROTATION
+    keep=~l1_housing_returns(raw_from_body)
+    points,keys=points[keep],keys[keep]
     return points, point_offsets(keys, minimum_points=32)
 
 
@@ -153,13 +171,18 @@ def point_offsets(keys, minimum_points=0):
     return np.rint(seconds.astype(float) * NANOSECONDS).astype(np.int64)
 
 
-def near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotation):
-    """Native returns within range of a near-body crossing, at one sensor origin."""
-    # This optional single-origin evidence cannot be used while walking.
-    # Reject a moving scan using two poses before deskewing every near ray.
+def near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotation,
+                        with_origins=False):
+    """Deskew actual endpoints and, optionally, their acquisition origins.
+
+    Legacy XYZ consumers require a stationary origin. Six-field consumers
+    check each measured segment independently, including during locomotion.
+    """
+    # The legacy single-origin format cannot represent walking. Reject it
+    # early; the production six-field format retains the measured origins.
     positions, rotations = interpolate_poses(*odom, np.array([start, end]))
     origins = positions + rotate(rotations, TRANSLATION)
-    if np.any(np.linalg.norm(origins-sensor_position, axis=1) > .005):
+    if not with_origins and np.any(np.linalg.norm(origins-sensor_position, axis=1) > .005):
         return None
     points, keys = raw
     aligned = points @ ROTATION.T
@@ -172,11 +195,15 @@ def near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotat
     xyz = aligned[valid][covered]
     positions, rotations = interpolate_poses(*odom, query[covered])
     origins = positions + rotate(rotations, TRANSLATION)
-    # The memory ray index assumes one origin. Omit this optional evidence
-    # during body motion that would shift the actual rays within a voxel.
-    if np.any(np.linalg.norm(origins - sensor_position, axis=1) > .005):
+    # Keep the legacy contract even when the origin excursion occurs only
+    # inside the scan rather than at its start/end poses.
+    if not with_origins and np.any(np.linalg.norm(origins - sensor_position, axis=1) > .005):
         return None
-    return rotate(end_rotation * [-1, -1, -1, 1], rotate(rotations, xyz) + origins - sensor_position)
+    inverse = end_rotation * [-1, -1, -1, 1]
+    endpoints = rotate(inverse, rotate(rotations, xyz) + origins - sensor_position)
+    if with_origins:
+        return np.column_stack((endpoints, rotate(inverse, origins-sensor_position)))
+    return endpoints
 
 
 class ScanPending(Exception):
@@ -184,7 +211,7 @@ class ScanPending(Exception):
         self.geometry = geometry
 
 
-def prepare_native_scan(stamp, pair, poses, planar):
+def prepare_native_scan(stamp, pair, poses, planar, with_clearance=True):
     """CPU work on an immutable snapshot; never reads clocks or publishes ROS."""
     raw = pair.get('raw_geometry')
     if 'geometry' not in pair:
@@ -202,15 +229,26 @@ def prepare_native_scan(stamp, pair, poses, planar):
     odom = tuple(map(np.asarray, zip(*poses)))
     positions, rotations = interpolate_poses(*odom, query)
     rays = None
-    if not planar:
+    if not planar and with_clearance:
         end_index = int(query.argmax())
         end_rotation = rotations[end_index]
         sensor_position = rotate(end_rotation, TRANSLATION) + positions[end_index]
         try:
-            rays = near_clearance_rays(raw, stamp, start, end, odom, sensor_position, end_rotation)
+            rays = near_clearance_rays(raw, stamp, start, end, odom, sensor_position,
+                                       end_rotation, with_origins=True)
         except ValueError:
             pass  # Optional clearance must not invalidate a validated navigation scan.
     return end, query, points, positions, rotations, rays
+
+
+def prepare_reference_rays(stamp, pair, poses, result):
+    end, query, _, positions, rotations, _ = result
+    index=int(query.argmax())
+    raw=pair.get('raw_geometry')
+    if raw is None:raw=decode_cloud(pair['raw'])
+    return near_clearance_rays(raw,stamp,int(query.min()),end,
+        tuple(map(np.asarray,zip(*poses))),
+        rotate(rotations[index],TRANSLATION)+positions[index],rotations[index],with_origins=True)
 
 
 class UnitreeNavigationSource(Node):
@@ -235,6 +273,9 @@ class UnitreeNavigationSource(Node):
         self.last_valid = None
         self.scan_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='native-deskew')
         self.pending_scan = None
+        self.clearance_worker=ThreadPoolExecutor(max_workers=1,thread_name_prefix='reference-rays')
+        self.pending_clearance=None
+        self.last_clearance_start=-math.inf
         self.processing_ms = 0.
         self.world_frame = self.declare_parameter('world_frame', 'odom_lio').value
         self.planar_frame = self.declare_parameter('planar_frame', '').value
@@ -252,7 +293,9 @@ class UnitreeNavigationSource(Node):
             self.pose_pub = self.create_publisher(Odometry, '/Odometry', qos)
             self.world_pub = self.create_publisher(PointCloud2, '/cloud_registered', qos)
             self.sensor_pub = self.create_publisher(PointCloud2, '/cloud_registered_body', qos)
-            self.rays_pub = self.create_publisher(PointCloud2, '/unitree/near_clearance_rays', qos)
+            # New topic prevents an older XYZ-only consumer from silently
+            # interpreting moving-origin segments as single-origin rays.
+            self.rays_pub = self.create_publisher(PointCloud2, '/unitree/near_clearance_segments', qos)
             motion_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT)
             self.create_subscription(SportModeState, '/lf/sportmodestate', self.on_body_motion, motion_qos)
             self.create_subscription(Twist, '/cmd_vel_guarded', self.on_command, motion_qos)
@@ -382,6 +425,8 @@ class UnitreeNavigationSource(Node):
             'last_rejection': self.last_rejection,
             'processing_ms': round(self.processing_ms, 1),
             'processing_pending': self.pending_scan is not None,
+            'clearance_ray_model': 'per_point_origin_v1',
+            'self_filter': 'l1_documented_housing_v1',
             'stationary_registration': self.registration.anchor is not None,
         })))
 
@@ -399,6 +444,7 @@ class UnitreeNavigationSource(Node):
         self.publish_scan()
 
     def publish_scan(self):
+        UnitreeNavigationSource.publish_clearance(self)
         if self.clock_fault or self.clock_offset is None or len(self.poses) < 2:
             return
         if self.pending_scan is not None:
@@ -413,6 +459,14 @@ class UnitreeNavigationSource(Node):
                 # still rejected by publish_geometry's original freshness guard.
                 if stamp > self.last_scan:
                     self.publish_geometry(stamp, *result)
+                    # Optional reference clearing must never delay current
+                    # navigation geometry, pose validation or obstacle scans.
+                    if (not self.planar_frame and self.pending_clearance is None and
+                            time.monotonic()-self.last_clearance_start >= .20):
+                        pair,poses=self.pending_inputs
+                        self.last_clearance_start=time.monotonic()
+                        self.pending_clearance=(self.output_stamp,self.clearance_worker.submit(
+                            prepare_reference_rays,stamp,pair,poses,result))
                 for old in tuple(self.scans):
                     if old <= stamp:
                         del self.scans[old]
@@ -439,12 +493,31 @@ class UnitreeNavigationSource(Node):
                 continue
             # Exactly one job, with latest-only inputs. Native pose callbacks
             # keep running while NumPy validates and deskews the cloud.
+            self.pending_inputs=(dict(pair),tuple(self.poses))
             self.pending_scan = (stamp, time.monotonic(), self.scan_worker.submit(
-                prepare_native_scan, stamp, dict(pair), tuple(self.poses), bool(self.planar_frame)))
+                prepare_native_scan, stamp, *self.pending_inputs, bool(self.planar_frame), False))
             return
+
+    def publish_clearance(self):
+        pending=getattr(self,'pending_clearance',None)
+        if pending is None or not pending[1].done():return
+        stamp,future=pending
+        self.pending_clearance=None
+        try:
+            rays=future.result()
+            age=(self.get_clock().now().nanoseconds-stamp)/1.e9
+            if rays is None or not -.05<=age<=.30:return
+            fields=[PointField(name=name,offset=4*i,datatype=PointField.FLOAT32,count=1)
+                    for i,name in enumerate(('x','y','z','origin_x','origin_y','origin_z'))]
+            self.rays_pub.publish(create_cloud(
+                Header(stamp=Time(nanoseconds=stamp).to_msg(),frame_id=SENSOR_FRAME),
+                fields,rays.astype(np.float32)))
+        except (ValueError,TypeError,BufferError):
+            pass  # A failed clearing job never asserts free space or stalls navigation.
 
     def destroy_node(self):
         self.scan_worker.shutdown(wait=True, cancel_futures=True)
+        self.clearance_worker.shutdown(wait=True, cancel_futures=True)
         return super().destroy_node()
 
     def publish_geometry(self, stamp, end, query, points, positions, rotations, rays=None):
@@ -467,7 +540,10 @@ class UnitreeNavigationSource(Node):
             self.planar_pub.publish(self.cloud(ros_stamp, self.planar_frame, planar))
         else:
             if rays is not None:
-                self.rays_pub.publish(self.cloud(ros_stamp, SENSOR_FRAME, rays))
+                fields = [PointField(name=name, offset=4*i, datatype=PointField.FLOAT32, count=1)
+                          for i,name in enumerate(('x','y','z','origin_x','origin_y','origin_z'))]
+                self.rays_pub.publish(create_cloud(Header(stamp=ros_stamp, frame_id=SENSOR_FRAME),
+                                                  fields, rays.astype(np.float32)))
             self.publish_registered(ros_stamp, world, end_position, end_rotation)
         if time.monotonic() - self.last_output > .25:
             self.good_frames = 0
@@ -500,15 +576,21 @@ class UnitreeNavigationSource(Node):
 
 
 def main():
-    rclpy.init()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
     node = UnitreeNavigationSource()
+    stopping=[False]
+    def request_stop(signum,frame):
+        stopping[0]=True
+    previous={sig:signal.signal(sig,request_stop) for sig in (signal.SIGINT,signal.SIGTERM)}
     try:
-        rclpy.spin(node)
+        while not stopping[0] and rclpy.ok():
+            rclpy.spin_once(node,timeout_sec=.10)
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
+        for sig,handler in previous.items():signal.signal(sig,handler)
 
 
 if __name__ == '__main__':

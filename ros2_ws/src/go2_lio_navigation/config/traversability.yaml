@@ -24,11 +24,11 @@ traversability_mapper:
     # Both 4 cm LIO safety overlays refine an 8 cm terrain cell exactly, while
     # measured obstacle endpoints retain their finer navigation positions.
     resolution: 0.08
-    # Cover the 5 m controller window; retain a separate 16 m planning field.
+    # Cover the 5 m controller window; match the 10 m planning field.
     local_length_x: 6.0
     local_length_y: 6.0
-    global_length_x: 16.0
-    global_length_y: 16.0
+    global_length_x: 10.0
+    global_length_y: 10.0
     min_points_per_cell: 2
     # The loop-closure cloud is already voxel-filtered at keyframes. Requiring
     # three points in every 10 cm cell makes the global grid effectively empty.

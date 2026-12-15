@@ -7,6 +7,7 @@
 #include <thread>
 #include "gtest/gtest.h"
 #include "go2_navigation/execution_safety.hpp"
+#include "go2_navigation/turn_recovery_search.hpp"
 #include "dwb_core/exceptions.hpp"
 #include "dwb_core/trajectory_critic.hpp"
 #include "nav2_costmap_2d/costmap_2d_ros.hpp"
@@ -33,6 +34,49 @@ public:
     setRobotFootprint(footprint);
   }
 };
+
+TEST(ExecutionAvoidance, BoundedStagesOpenAPivotWithoutEnteringUnobservedRear)
+{
+  using namespace go2_navigation;
+  std::vector<ObstaclePoint> walls;
+  for (double x=-.30;x<=.351;x+=.02) {
+    walls.push_back({x,.26});walls.push_back({x,-.26});
+  }
+  const auto points_at=[&](RecoveryPose p) {
+    auto points=walls;const double c=std::cos(p.yaw),s=std::sin(p.yaw);
+    for (auto & q:points) {const double x=q.x-p.x,y=q.y-p.y;q.x=c*x+s*y;q.y=-s*x+c*y;}
+    return points;
+  };
+  const auto edge=[&](RecoveryPose p,RecoveryMotion m) {
+    if (m.speed<0.) {return false;}
+    return execution_arc_clear(points_at(p),m.speed,0.,m.yaw_rate,.39,.185,m.duration);
+  };
+  const auto finish=[&](RecoveryPose p,double turn) {
+    return execution_arc_clear(points_at(p),0.,0.,turn,.41,.205,1.);
+  };
+  EXPECT_FALSE(finish({},M_PI));
+  for (double distance:{.12,.20,.28}) {EXPECT_FALSE(finish({distance,0.,0.},M_PI));}
+  const auto path=search_turn_recovery(M_PI,edge,finish,100.);
+  ASSERT_GE(path.size(),2u);ASSERT_LE(path.size(),3u);
+  RecoveryPose pose;
+  for (const auto & motion:path) {
+    EXPECT_GE(motion.speed,0.);EXPECT_TRUE(edge(pose,motion));pose=recovery_endpoint(pose,motion);
+  }
+  EXPECT_TRUE(finish(pose,std::remainder(M_PI-pose.yaw,2.*M_PI)));
+  EXPECT_LE(std::hypot(pose.x,pose.y),.85);
+  EXPECT_TRUE(search_turn_recovery(M_PI,[](auto,auto){return false;},finish).empty());
+}
+
+TEST(ExecutionAvoidance, MeasuredRearFloorEnablesVisibilityWithoutErasingObstacleChecks)
+{
+  go2_navigation::ExecutionContext c;c.enabled=c.ready=true;c.half_length=.38;c.half_width=.175;
+  EXPECT_FALSE(c.allows(-.24,0.,0.));
+  for (double y=-1.8;y<=1.81;y+=.05) {c.observed_rays.push_back({-2.,y});}
+  EXPECT_TRUE(c.reverse_observed(.8));EXPECT_TRUE(c.allows(-.24,0.,0.));
+  c.points={{-.40,0.}};
+  EXPECT_FALSE(c.allows(-.24,0.,0.));
+  c.points.clear();c.observed_rays.clear();EXPECT_FALSE(c.allows(-.24,0.,0.));
+}
 
 TEST(GaitSafetyCritics, SoftCornerCostDoesNotCloseADoorButHardCollisionStillRejects)
 {
@@ -97,6 +141,10 @@ TEST(GaitSafetyCritics, EnforcesNearLimitsAndKeepsContinuityOnlyForTheSameGoal)
   trajectory.velocity.x = 0.169; trajectory.velocity.theta = 0.0;
   EXPECT_THROW(critic->scoreTrajectory(trajectory), dwb_core::IllegalTrajectoryException);
   trajectory.velocity.x = 0.26; trajectory.velocity.theta = 0.58;
+  // The old 0.26 m/s pass is feasible but now unnecessarily slow; prefer
+  // the requested 50%-of-cruise gait while preserving heading continuity.
+  EXPECT_GT(critic->scoreTrajectory(trajectory), 0.0);
+  trajectory.velocity.x = 0.40;
   EXPECT_DOUBLE_EQ(critic->scoreTrajectory(trajectory), 0.0);
   critic->debrief(trajectory.velocity);
   critic->reset();
@@ -221,6 +269,81 @@ TEST(ExecutionAvoidance, FactoryNearReturnIsCheckedBeforeSelectingWalkingAndPivo
   EXPECT_TRUE(context.allows(.24,0.,0.));
 }
 
+TEST(ExecutionAvoidance, FullPivotIncludesTheForwardGuardOutsideTheBodyRectangle)
+{
+  go2_navigation::ExecutionContext context;
+  context.enabled=context.ready=true;context.half_length=.38;context.half_width=.175;
+  context.near_guard_start=.14;context.near_guard_end=.43;context.near_guard_half_width=.205;
+  // Radius exceeds the body's circumscribed circle, but the front guard will
+  // reach it during a left turn. Both alignment and recovery must reject it.
+  context.raw={{.30,.32}};context.points=context.raw;
+  EXPECT_TRUE(go2_navigation::execution_arc_clear(context.points,0.,0.,1.57,.38,.175,1.));
+  EXPECT_FALSE(context.pivot_clear(1.57));
+  EXPECT_TRUE(context.pivot_clear(-.4));
+}
+
+TEST(ExecutionAvoidance, MemoryDisabledStillRequiresFreshScansAndKeepsImmediateCollisionChecks)
+{
+  const char * domain=std::getenv("ROS_DOMAIN_ID"),*local=std::getenv("ROS_LOCALHOST_ONLY");
+  if (!domain || std::string(domain)!="90" || !local || std::string(local)!="1") {
+    GTEST_SKIP()<<"Requires isolated localhost domain 90";
+  }
+  if (!rclcpp::ok()) {rclcpp::init(0,nullptr);}
+  auto node=std::make_shared<nav2_util::LifecycleNode>("memory_disabled_execution_test");
+  for (const auto & prefix: {std::string("Live"),std::string("Remembered")}) {
+    node->declare_parameter(prefix+".execution_safety.enabled",true);
+    node->declare_parameter(prefix+".execution_safety.body_front",.38);
+    node->declare_parameter(prefix+".execution_safety.body_rear",.38);
+    node->declare_parameter(prefix+".execution_safety.body_half_width",.175);
+  }
+  node->declare_parameter("Live.execution_safety.memory_required",false);
+  go2_navigation::ExecutionSafety live(node,"Live","base_link"), remembered(node,"Remembered","base_link");
+  auto scan_pub=node->create_publisher<sensor_msgs::msg::LaserScan>("/scan_safety",rclcpp::SensorDataQoS());
+  scan_pub->on_activate();
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(node->get_node_base_interface());
+  EXPECT_FALSE(live.snapshot("odom",0.,0.,0.).ready);
+  auto publish=[&](bool occupied) {
+    for (int i=0;i<30;++i) {
+      sensor_msgs::msg::LaserScan scan;
+      scan.header.frame_id="base_link";scan.header.stamp=node->now();
+      scan.range_min=.05;scan.range_max=5.;scan.angle_min=-.30;scan.angle_increment=.01;
+      scan.ranges.assign(61,std::numeric_limits<float>::infinity());
+      if (occupied) {scan.ranges[30]=.40F;}
+      scan_pub->publish(scan);executor.spin_some();
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  };
+  publish(false);
+  auto current=live.snapshot("odom",0.,0.,0.);
+  ASSERT_TRUE(current.ready);EXPECT_TRUE(current.memory.empty());
+  EXPECT_TRUE(current.allows(.24,0.,0.));
+  EXPECT_FALSE(remembered.snapshot("odom",0.,0.,0.).ready);
+  auto feedback = node->create_publisher<geometry_msgs::msg::TwistStamped>(
+    "/safety/rejected_gait", rclcpp::QoS(1));
+  feedback->on_activate();
+  geometry_msgs::msg::TwistStamped blocked;
+  blocked.header.frame_id = "base_link";
+  blocked.header.stamp = node->now();
+  blocked.twist.linear.x = .24;
+  blocked.twist.angular.z = -.7;
+  feedback->publish(blocked);
+  publish(false);
+  current = live.snapshot("odom",0.,0.,0.);
+  EXPECT_FALSE(current.allows(.24, 0., -.7));
+  EXPECT_TRUE(current.allows(.24, 0., .7));
+  EXPECT_TRUE(current.allows(0., 0., -.7));
+  EXPECT_TRUE(current.allows(0., 0., 0.));
+  std::this_thread::sleep_for(std::chrono::milliseconds(410));
+  publish(false);
+  EXPECT_TRUE(live.snapshot("odom",0.,0.,0.).allows(.24,0.,-.7));
+  publish(true);EXPECT_FALSE(live.snapshot("odom",0.,0.,0.).allows(.24,0.,0.));
+  publish(false);EXPECT_TRUE(live.snapshot("odom",0.,0.,0.).allows(.24,0.,0.));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  EXPECT_FALSE(live.snapshot("odom",0.,0.,0.).ready);
+  executor.remove_node(node->get_node_base_interface());
+}
+
 TEST(ExecutionAvoidance, NativeConstraintSnapshotRetainsEvidenceAgeAndClosesOnInvalidOrStaleData)
 {
   const char * domain=std::getenv("ROS_DOMAIN_ID");
@@ -243,11 +366,23 @@ TEST(ExecutionAvoidance, NativeConstraintSnapshotRetainsEvidenceAgeAndClosesOnIn
   raw->on_activate();memory->on_activate();native->on_activate();
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node->get_node_base_interface());
-  auto publish=[&](std::string frame,bool occupied,double evidence,double lag=0.) {
+  auto publish=[&](std::string frame,bool occupied,double evidence,double lag=0.,int floor_mode=0) {
       for (int i=0;i<35;++i) {
         sensor_msgs::msg::LaserScan scan;
         scan.header.frame_id="base_link";scan.header.stamp=node->now();
-        scan.range_min=.1;scan.range_max=5.;raw->publish(scan);
+        scan.range_min=.1;scan.range_max=5.;
+        scan.angle_min=-M_PI;scan.angle_increment=M_PI/90.;
+        scan.ranges.assign(181,std::numeric_limits<float>::infinity());
+        scan.intensities.assign(181,std::numeric_limits<float>::quiet_NaN());
+        if (floor_mode!=0) {
+          for (std::size_t j=0;j<scan.ranges.size();++j) {
+            const double a=scan.angle_min+j*scan.angle_increment;
+            if (std::cos(a)<-std::cos(.75)) {scan.intensities[j]=-2.;}
+          }
+        }
+        if (floor_mode==2) {scan.intensities.assign(181,2.);}
+        if (floor_mode==3) {scan.intensities.resize(1);}
+        raw->publish(scan);
         sensor_msgs::msg::PointCloud2 cloud;
         cloud.header.frame_id="odom";cloud.header.stamp=node->now();
         cloud.height=1;cloud.point_step=8;cloud.fields.resize(2);
@@ -278,6 +413,15 @@ TEST(ExecutionAvoidance, NativeConstraintSnapshotRetainsEvidenceAgeAndClosesOnIn
   EXPECT_TRUE(context.allows(0.,0.,-.65));
   publish("odom",false,0.);
   EXPECT_TRUE(safety.snapshot("odom",0.,0.,0.).allows(.24,0.,0.));
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).allows(-.24,0.,0.));
+  publish("odom",false,0.,0.,1);
+  EXPECT_TRUE(safety.snapshot("odom",0.,0.,0.).allows(-.24,0.,0.));
+  publish("odom",false,0.,0.,2);
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).allows(-.24,0.,0.));
+  publish("odom",false,0.,0.,1);
+  EXPECT_TRUE(safety.snapshot("odom",0.,0.,0.).allows(-.24,0.,0.));
+  publish("odom",false,0.,0.,3);
+  EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).allows(-.24,0.,0.));
   publish("unavailable",false,0.);
   EXPECT_FALSE(safety.snapshot("odom",0.,0.,0.).ready);
   publish("odom",true,.50);

@@ -9,14 +9,16 @@
             <LatestGoalPose input="{goal}" output="{planning_goal}" />
             <Fallback>
               <Sequence>
-                <PathEndsAtGoal path="{path}" goal="{planning_goal}" />
-                <Inverter>
-                  <PathExpiringTimer seconds="3.0" path="{path}" />
-                </Inverter>
+                <!-- Check validity at 5 Hz; healthy exact paths do not expire.
+                     Staging paths periodically retry the occupied final goal. -->
+                <CanReusePath path="{path}" goal="{planning_goal}" planned_goal="{planned_goal}" planned_at="{planned_at}" staging_retry="2.0" />
                 <TruncatePathLocal input_path="{path}" output_path="{validation_path}" distance_forward="4.0" distance_backward="0.0" />
                 <IsPathValid path="{validation_path}" server_timeout="{server_timeout}" />
               </Sequence>
-              <ComputePathToPose server_timeout="1000" goal="{planning_goal}" path="{path}" planner_id="GridBased" />
+              <Sequence>
+                <ComputePathToPose server_timeout="1000" goal="{planning_goal}" path="{candidate_path}" planner_id="GridBased" />
+                <RememberPlanningGoal candidate="{candidate_path}" path="{path}" goal="{planning_goal}" planned_goal="{planned_goal}" planned_at="{planned_at}" />
+              </Sequence>
             </Fallback>
           </Sequence>
         </RateController>
@@ -25,12 +27,18 @@
           <ReactiveFallback name="ControllerRecovery">
             <GoalUpdated />
             <RoundRobin name="WaitThenTurn">
-              <Wait wait_duration="1" />
-              <Fallback name="CheckedHalfTurn">
-                <Spin spin_dist="3.14159265" time_allowance="12.0" server_timeout="1000" />
-                <Spin spin_dist="-3.14159265" time_allowance="12.0" server_timeout="1000" />
+              <Sequence name="WaitAndReplan">
                 <Wait wait_duration="1" />
-              </Fallback>
+                <InvalidatePlanningGoal goal="{planning_goal}" planned_goal="{planned_goal}" />
+              </Sequence>
+              <Sequence name="TurnAndReplan">
+                <Fallback name="CheckedHalfTurn">
+                  <Spin spin_dist="3.14159265" time_allowance="12.0" server_timeout="1000" />
+                  <Spin spin_dist="-3.14159265" time_allowance="12.0" server_timeout="1000" />
+                  <Wait wait_duration="1" />
+                </Fallback>
+                <InvalidatePlanningGoal goal="{planning_goal}" planned_goal="{planned_goal}" />
+              </Sequence>
             </RoundRobin>
           </ReactiveFallback>
         </RecoveryNode>

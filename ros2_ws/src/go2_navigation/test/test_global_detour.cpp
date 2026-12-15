@@ -29,6 +29,38 @@ public:
   }
 };
 
+TEST(GlobalDetour, SimplifiesSafeGridBendsWithoutChangingTheExactGoal)
+{
+  if (!rclcpp::ok()) {rclcpp::init(0,nullptr);}
+  auto node=std::make_shared<nav2_util::LifecycleNode>("simple_route_test");
+  auto map=std::make_shared<DetourCostmap>();
+  auto tf=std::make_shared<tf2_ros::Buffer>(node->get_clock());
+  auto * grid=map->getCostmap();
+  // Uniform soft costs force the searched path rather than the direct fast
+  // path. There is no reason for any grid staircase or lateral correction.
+  for (unsigned int y=0;y<200;++y) {
+    for (unsigned int x=0;x<200;++x) {grid->setCost(x,y,30);}
+  }
+  pluginlib::ClassLoader<nav2_core::GlobalPlanner> loader("nav2_core","nav2_core::GlobalPlanner");
+  auto planner=loader.createSharedInstance("go2_navigation::ExactGoalSmac2D");
+  node->declare_parameter("Simple.preferred_clearance",.60);
+  planner->configure(node,"Simple",tf,map);planner->activate();
+  geometry_msgs::msg::PoseStamped start,goal;
+  start.header.frame_id=goal.header.frame_id="map";
+  start.pose.orientation.w=goal.pose.orientation.w=1.;
+  start.pose.position.x=-.7;goal.pose.position.x=.7;goal.pose.position.y=.23;
+  const auto path=planner->createPlan(start,goal);
+  ASSERT_GT(path.poses.size(),2u);
+  double length=0.;
+  for (std::size_t i=1;i<path.poses.size();++i) {
+    const auto & a=path.poses[i-1].pose.position;const auto & b=path.poses[i].pose.position;
+    length+=std::hypot(b.x-a.x,b.y-a.y);
+  }
+  EXPECT_LE(length,std::hypot(1.4,.23)+.015);
+  EXPECT_EQ(path.poses.back().pose,goal.pose);
+  planner->deactivate();planner->cleanup();
+}
+
 TEST(GlobalDetour, RoutesAroundPersonAndReturnsToDirectPathAfterRemoval)
 {
   if (!rclcpp::ok()) {rclcpp::init(0,nullptr);}
@@ -236,6 +268,14 @@ TEST(GlobalDetour, DirectKnownFreeRoutePrecedesSearchAndRechecksEveryRequest)
       }
     };
   check_direct();
+  // The common LIO policy allows a straight route through a shallow, known
+  // soft band instead of steering around tiny cost differences. A higher
+  // band/unknown/new obstacle must still force a checked search.
+  node->set_parameter(rclcpp::Parameter("Fast.direct_path_max_cost",35));
+  grid->setCost(100,100,30);check_direct();
+  grid->setCost(100,100,36);requires_search();
+  grid->setCost(100,100,0);
+  node->set_parameter(rclcpp::Parameter("Fast.direct_path_max_cost",20));
   // A new obstacle, unknown cell or soft inflated band invalidates the shortcut.
   for (const unsigned char cost : {nav2_costmap_2d::LETHAL_OBSTACLE,
       nav2_costmap_2d::NO_INFORMATION, static_cast<unsigned char>(21)})

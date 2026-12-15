@@ -22,6 +22,7 @@ import numpy as np
 import rclpy
 from rclpy.qos import QoSProfile,DurabilityPolicy,qos_profile_sensor_data
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Path as NavigationPath
 from nav2_msgs.srv import ManageLifecycleNodes
 from action_msgs.srv import CancelGoal
 from lifecycle_msgs.msg import Transition
@@ -35,6 +36,9 @@ def main():
     def start(args):
         p=subprocess.Popen(args,start_new_session=True);children.append(p);return p
     try:
+        plans=[]
+        fixture.create_subscription(NavigationPath,'/plan',
+            lambda m:plans.append(time.monotonic()),qos_profile_sensor_data)
         diagnostic={}
         fixture.create_subscription(String,'/safety/motion_diagnostics',
             lambda m:diagnostic.update(json.loads(m.data)),qos_profile_sensor_data)
@@ -114,6 +118,9 @@ def main():
         assert min(fixture.body_clearances,default=math.inf)>=fixture.protection_margin-.001
         print('PASS closed-loop rear goal reaches %.3f m error in %.2f s without entering the padded obstacle' %
               (error,time.monotonic()-started),flush=True)
+        plan_count=sum(t>=started for t in plans)
+        assert 1<=plan_count<=5, ('excessive global plans',plan_count)
+        print('PASS actual NavigateToPose global plans: %d (budget <=5)' % plan_count,flush=True)
         first_safe=next((v[0]-started for v in fixture.safe_history
                         if v[0]>=started and (abs(v[1])>.001 or abs(v[2])>.001)),None)
         print('TIMING first rear-goal guarded motion after %.3f s' % first_safe,flush=True)
@@ -128,6 +135,9 @@ def main():
         error=math.hypot(fixture.x,fixture.y)
         assert error<=fixture.goal_tolerance+1.e-6,error
         assert min(fixture.body_clearances,default=math.inf)>=fixture.protection_margin-.001
+        plan_count=sum(t>=started for t in plans)
+        assert 1<=plan_count<=5, ('excessive global plans',plan_count)
+        print('PASS actual NavigateToPose global plans: %d (budget <=5)' % plan_count,flush=True)
         first_safe=next((v[0]-started for v in fixture.safe_history
                         if v[0]>=started and (abs(v[1])>.001 or abs(v[2])>.001)),None)
         print('PASS second reverse-direction goal reaches %.3f m error in %.2f s; first guarded motion %.3f s' %
@@ -142,6 +152,7 @@ def main():
             fixture.create_subscription(GoalStatusArray,'/spin/_action/status',spin_status,
                 QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL))
             fixture.freeze_translation=True
+            recovery_started=time.monotonic()
             target.pose.position.x=-1.5
             goal=NavigateToPose.Goal();goal.pose=target
             sent=fixture.navigator.send_goal_async(goal);fixture.until(sent.done)
@@ -152,7 +163,9 @@ def main():
             assert result.result().status==4,(result.result(),spins)
             assert math.hypot(fixture.x+1.5,fixture.y)<=fixture.goal_tolerance+1.e-6
             assert min(fixture.body_clearances,default=math.inf)>=fixture.protection_margin-.001
-            print('PASS stalled translation triggers checked half-turn, then replans and reaches original goal',flush=True)
+            recovery_plans=sum(t>=recovery_started for t in plans)
+            assert 3<=recovery_plans<=5,('fresh plan per recovery; bounded total',recovery_plans)
+            print('PASS stalled translation triggers checked half-turn, then resumes and reaches original goal; global plans=%d' % recovery_plans,flush=True)
     finally:
         # Keep sensors/TF alive while Nav2 cancels and cleans up. Removing
         # them first races its active action and component destruction.

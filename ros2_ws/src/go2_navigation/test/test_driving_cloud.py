@@ -11,10 +11,41 @@ from rclpy.time import Time
 from go2_navigation.driving_cloud import (
     height_voxels, historical_voxels, reference_geometry, reference_voxel_indices,RollingLiveVoxels,
     STRUCTURE_SIZE,reference_display_samples,historical_layers,STRUCTURE_LOD_SIZES,
-    reference_structure_keep,flat_reference_display,live_voxels)
+    reference_structure_keep,flat_reference_display,live_voxels,reference_geometry_arrays)
 
 
 class DrivingCloudTests(unittest.TestCase):
+    def test_fast_display_columns_preserve_signed_cells_and_large_extent(self):
+        from go2_navigation.driving_cloud import xy_keys
+        for points in (np.array([[-.001,0.,0.],[-.08,0.,1.],[0.,0.,0.],
+                                 [.08,-.08,.2],[0.,0.,.2]]),
+                       np.array([[-1.e9,-1.e9,0.],[1.e9,1.e9,0.],[1.e9,1.e9,1.]])):
+            cells=np.floor(points[:,:2]/.08).astype(np.int64)
+            old=np.ascontiguousarray(cells).view([('x','<i8'),('y','<i8')]).ravel()
+            expected=np.unique(old,return_index=True,return_inverse=True)
+            actual=np.unique(xy_keys(points,.08),return_index=True,return_inverse=True)
+            np.testing.assert_array_equal(actual[1],expected[1])
+            np.testing.assert_array_equal(actual[2],expected[2])
+
+    def test_confirmed_obstacle_survives_crossing_and_does_not_grow(self):
+        source=np.array([[0.,0.,0.],[0.,.01,.2],[0.,.3,.8],[.8,0.,.2]])
+        heights=np.array([0.,.2,.8,np.nan]);before=source.copy()
+        for x in (-2.,-1.49,0.,1.,1.49,1.51,3.2,9.):
+            p,h,s=reference_display_samples(source,heights,(x,0.),structure_confirmed=True)
+            self.assertEqual(len(p),4)
+            self.assertTrue(np.any(h==.2))
+            np.testing.assert_allclose(s[h!=0.],.08)
+        np.testing.assert_array_equal(source,before)
+
+    def test_sub_ten_cm_noise_snaps_only_over_observed_floor(self):
+        floor=np.array([[-.08,-.08,-.35],[-.08,.08,-.35],[.08,-.08,-.35],[.08,.08,-.35]])
+        source=np.vstack((floor,[[0.,0.,-.26],[.01,0.,-.25],[2.,0.,-.26]]))
+        heights=np.r_[np.zeros(4),.09,.10,.09]
+        ground,raised,h=reference_geometry_arrays(source,heights)
+        self.assertEqual(len(ground),5)
+        np.testing.assert_allclose(np.sort(h),[.09,.10])
+        self.assertTrue(np.allclose(ground[:,2],-.35))
+
     def test_flat_history_and_two_metre_ceiling_do_not_modify_metric_source(self):
         points=np.array([[0.,0.,-.35],[1.,0.,-.23],[1.,1.,-.03],
                          [2.,1.,1.7],[2.,2.,1.8],[3.,1.,2.5]])
@@ -58,13 +89,44 @@ class DrivingCloudTests(unittest.TestCase):
         far=np.vstack([distant+[0.,0.,i*.05] for i in range(25)])
         source=np.vstack((near,far));height=np.r_[np.zeros(len(near)),far[:,2]+.35]
         points,h,sizes=reference_display_samples(source,height,(0.,0.))
-        actual=points[np.isclose(sizes,.08)]
+        actual=points[np.isclose(sizes,.08) & (h==0.)]
         self.assertEqual(len(actual),len(near))
         self.assertLessEqual(len(points),16000)
         np.testing.assert_allclose(np.unique(sizes),[.08,.32])
         # A real 12 cm object sharing a coarse floor voxel must survive.
         p,h,s=reference_display_samples(np.array([[9.,0.,-.32],[9.,0.,-.20]]),np.array([0.,.12]),(0.,0.))
         self.assertTrue(np.any(h>=.12))
+
+    def test_unknown_floor_speckles_need_four_coherent_ground_columns(self):
+        floor=np.array([[-.08,-.08,-.35],[-.08,.08,-.35],
+                        [.08,-.08,-.35],[.08,.08,-.35]])
+        source=np.vstack((floor,[[0.,0.,-.34],[.01,0.,-.24],[2.,0.,-.35]]))
+        height=np.r_[np.zeros(4),[np.nan]*3];before=source.copy()
+        ground,raised,h=reference_geometry_arrays(source,height)
+        self.assertEqual(len(ground),5)
+        self.assertEqual(len(raised),2)
+        self.assertTrue(np.isnan(h).all())
+        np.testing.assert_array_equal(source,before)
+        # A step or missing neighbours cannot establish one local floor.
+        source[0,2]-=.08
+        ground,raised,h=reference_geometry_arrays(source,height)
+        self.assertEqual(len(ground),4)
+        self.assertEqual(len(raised),3)
+
+    def test_budget_keeps_measured_floor_under_dense_vertical_stacks(self):
+        floor=np.array([[x,y,-.35] for x in np.arange(.01,.8,.08)
+                        for y in np.arange(.01,.8,.08)])
+        stacks=np.vstack([floor+[0.,0.,h] for h in np.arange(.2,1.8,.08)])
+        source=np.vstack((floor,stacks));height=np.r_[np.zeros(len(floor)),stacks[:,2]+.35]
+        points,h,sizes=reference_display_samples(source,height,(0.,0.),limit=300)
+        self.assertLessEqual(len(points),300)
+        self.assertEqual(np.count_nonzero(h==0.),len(floor))
+        self.assertGreater(np.count_nonzero(h>.15),0)
+        # A coarse cell must retain its measured floor as well as a low object.
+        points,h,_=reference_display_samples(np.array([[9.,0.,-.32],[9.,0.,-.20]]),
+                                             np.array([0.,.12]),(0.,0.))
+        self.assertEqual(len(points),2)
+        np.testing.assert_allclose(np.sort(h),[0.,.12])
 
     def test_lod_layers_have_disjoint_data_and_bounded_total_with_no_invented_points(self):
         rng=np.random.default_rng(6)
@@ -112,6 +174,60 @@ class DrivingCloudTests(unittest.TestCase):
         unknown=output['rgb'][np.abs(output['x']-.7)<.05]
         self.assertTrue(np.any(unknown==((97<<16)|(126<<8)|142)))
         self.assertEqual(bytes(source.data),original)
+
+    def test_remembered_rear_keeps_measured_shape_and_colours_until_cleared(self):
+        cache=RollingLiveVoxels()
+        ground=PoseStamped();ground.pose.orientation.w=1.
+        transform=Transform();transform.rotation.w=1.
+        def cloud(t,frame,points,names):
+            fields=[PointField(name=n,offset=4*i,datatype=7,count=1) for i,n in enumerate(names)]
+            header=Header(stamp=Time(nanoseconds=int(t*1.e9)).to_msg(),frame_id=frame)
+            return create_cloud(header,fields,np.asarray(points,dtype=np.float32).reshape(-1,len(names)))
+        def memory(t,points,frame='odom_lio'):
+            cache.on_memory(cloud(t,frame,points,['x','y','z_min','z_max']))
+        def update(t,points=()):
+            return cache.update(cloud(t,'base_link',points,'xyz'),ground,transform)
+        rear=[(-1.025,.125,.22),(-1.025,.125,.68),(-1.125,.125,.36)]
+        front=(1.,.1,.22)
+        cells=[(-1.025,.125,.20,.70),(-1.125,.125,.33,.38)]
+        original=update(1.,rear)
+        memory(1.1,cells)
+        self.assertEqual(update(1.11,[front]).width,4)
+        memory(1.4,cells)
+        self.assertEqual(update(1.41).data, original.data)
+        # Beyond the 2 m controller snapshot, rotation and translation
+        # never alter the original odometry-frame surface or its colour.
+        transform.translation.x=2.
+        transform.rotation.w=0.;transform.rotation.z=1.
+        memory(1.6,cells)
+        self.assertEqual(update(1.61).data, original.data)
+        memory(1.7,[(-1.025,.125,.20,.25)])
+        remaining=read_points(update(1.71))
+        self.assertEqual(len(remaining),1)
+        self.assertAlmostEqual(remaining['z'][0],.22-.04)
+        memory(1.8,[])
+        self.assertEqual(update(1.81).width,0)
+        memory(1.9,cells)
+        self.assertEqual(update(1.91).width,0)  # Never reconstruct a cleared surface.
+
+    def test_memory_does_not_promote_noise_or_survive_invalid_or_stale_support(self):
+        for failure in ('stale','unavailable','wrong_cell','wrong_height'):
+            cache=RollingLiveVoxels()
+            ground=PoseStamped();ground.pose.orientation.w=1.
+            tf=Transform();tf.rotation.w=1.
+            def message(t,frame,names,data):
+                fields=[PointField(name=k,offset=i*4,datatype=7,count=1) for i,k in enumerate(names)]
+                return create_cloud(Header(stamp=Time(seconds=t).to_msg(),frame_id=frame),fields,
+                                    np.asarray(data,dtype=np.float32).reshape(-1,len(names)))
+            cache.on_memory(message(1,'odom_lio',['x','y','z_min','z_max'],[[1.025,0.,.1,.3]]))
+            cache.update(message(1,'base_link','xyz',[[1.02,.01,.2],[1.23,.01,.2]]),ground,tf)
+            self.assertEqual(len(cache.confirmed),1)
+            if failure!='stale':
+                frame='unavailable' if failure=='unavailable' else 'odom_lio'
+                bounds=[1.075 if failure=='wrong_cell' else 1.025,0.,
+                        .26 if failure=='wrong_height' else .1,.3]
+                cache.on_memory(message(2,frame,['x','y','z_min','z_max'],[bounds]))
+            self.assertEqual(cache.update(message(2,'base_link','xyz',[]),ground,tf).width,0)
 
     def test_live_window_combines_quadrants_expires_trails_and_clears_on_source_loss(self):
         cache=RollingLiveVoxels()

@@ -10,6 +10,26 @@ ROTATION = np.array([[.5261139467, -.8101357845, .2586196546],
                      [.1408540419, -.2168968986, -.9659792308]])
 TRANSLATION = np.array([.2821600512, 0., 0.])
 
+# L1 manual v1.0, mechanical dimensions and point-cloud coordinates (pp. 8–9):
+# 75 x 75 x 65 mm; raw origin at the bottom centre, +Z into the scanner.
+# Use only the inscribed cylinder, without padding into external free space.
+# This is a housing-volume mask, NOT a multipath/ghost-return classifier.
+L1_HOUSING_RADIUS = .0375
+L1_HOUSING_HEIGHT = .065
+
+
+def l1_housing_returns(raw_points):
+    """Points inside the nominal L1 body, in the factory raw LiDAR frame.
+
+    Apply before deskew/world registration. The radial bound is invariant to
+    the scanner's rotation. Never interpret a rejected endpoint as free space.
+    The Go2 bracket outside these documented bounds is intentionally excluded.
+    """
+    points=np.asarray(raw_points,dtype=float).reshape(-1,3)
+    return (np.isfinite(points).all(axis=1)&
+            (points[:,0]*points[:,0]+points[:,1]*points[:,1]<L1_HOUSING_RADIUS**2)&
+            (points[:,2]>=0.)&(points[:,2]<L1_HOUSING_HEIGHT))
+
 
 def decode_cloud(message):
     """Decode only the verified factory format, including correspondence IDs."""

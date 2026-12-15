@@ -16,6 +16,7 @@ from PyQt5.QtWidgets import QComboBox, QHBoxLayout, QLabel, QPushButton, QVBoxLa
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+TRACKING_DISPLAY_TOPIC = '/visualization/navigation_active_path'
 LIVE_VOXEL_TOPIC = '/visualization/navigation_live_voxels'
 STRUCTURE_VOXEL_TOPIC = '/visualization/navigation_structure_voxels'
 LIVE_VOXEL_SIZE = .08
@@ -63,6 +64,9 @@ def build_ui_rviz_profile(source: dict, view_mode='overview') -> dict:
         if display['Class'] == 'rviz_default_plugins/Path':
             planned = display.get('Topic', {}).get('Value') == '/plan'
             display.update({'Enabled': planned, 'Value': planned, 'Buffer Length': 1})
+            if planned:
+                display['Topic'].update({'Value': TRACKING_DISPLAY_TOPIC,
+                                         'Durability Policy': 'Volatile', 'Depth': 1})
     manager['Global Options']['Background Color'] = '8; 12; 20'
     _configure_driving_view(manager, follow_robot=view_mode == 'follow')
     if view_mode == 'overview':
@@ -286,7 +290,7 @@ class RvizView(QWidget):
         self.view_selector.currentIndexChanged.connect(self._change_view)
         toolbar.addWidget(self.view_selector)
         toolbar.addStretch()
-        reset = QPushButton('重置视角')
+        reset = self.reset_button = QPushButton('重置视角')
         reset.setToolTip('恢复当前视图的默认视角')
         reset.clicked.connect(self.reload_view)
         self.expand_button = QPushButton('展开地图')
@@ -325,6 +329,15 @@ class RvizView(QWidget):
 
     def set_expanded(self, expanded):
         self.expand_button.setText('恢复侧栏' if expanded else '展开地图')
+
+    def take_map_controls(self):
+        """Let the inspection rail host the view controls outside the map."""
+        self.expand_button.hide()
+        self.legend.hide()
+        for widget in (self.view_selector, self.reset_button):
+            self.toolbar.removeWidget(widget)
+        self.reset_button.setStyleSheet('')
+        return self.view_selector, self.reset_button
 
     def reload_view(self):
         if self._restart_requested:
@@ -367,7 +380,9 @@ class RvizView(QWidget):
         if QGuiApplication.platformName() != 'xcb':
             self._show_error('RViz 嵌入需要 X11。请用 QT_QPA_PLATFORM=xcb bash scripts/run_ui.sh 启动。')
             return
-        chrome_height = self.toolbar.sizeHint().height() + self.legend.sizeHint().height()
+        chrome_height = self.toolbar.sizeHint().height()
+        if not self.legend.isHidden():
+            chrome_height += self.legend.sizeHint().height()
         window_size = (max(480, self.width()), max(320, self.height() - chrome_height))
         config = rviz_config_path(self.view_mode, window_size)
         if not config.is_file():

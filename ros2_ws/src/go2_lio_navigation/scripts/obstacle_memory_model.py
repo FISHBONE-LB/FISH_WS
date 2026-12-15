@@ -153,6 +153,18 @@ def clearing_delta(geometry,rays,pose,stamp,previous_stamp,clear_window=4.,
             if rays.ground_supported(ground_plane):visible|=near[candidates]
             floor=candidates[visible]
             free[floor]=True;support[floor]=False
+        # The configured flat-ground use case treats sub-10 cm noise as floor,
+        # but old memory needs fresh LOCAL floor observations, not just age or
+        # a plane extrapolated into the body's blind patch. Keep full height
+        # volumes >=10 cm and anything still supported by an occupied return.
+        candidates=np.flatnonzero((lower>=-.06)&(upper<.10-1.e-6)&~support)
+        if len(candidates) and rays.ground_supported(ground_plane):
+            xy=geometry[candidates,:2]
+            observed=rays.supported_floor_many(xy,ground_plane)
+            visible=rays.on_ground_many(xy,ground_plane)|rays.sees_beyond(
+                xy,ground_plane,ground_only=True)
+            floor=candidates[observed&visible]
+            free[floor]=True
         if dynamic_flags is not None:
             selected=np.flatnonzero(dynamic)
             if len(selected):
@@ -244,6 +256,105 @@ def reference_clear_volumes(cells, ground_plane, radius=.04):
     low=np.maximum(cells[:,5],floor+.08)
     valid=np.isfinite(low)&np.isfinite(cells[:,6])&(cells[:,6]>low)
     return np.column_stack((cells[valid,:2],low[valid],cells[valid,6],np.full(valid.sum(),radius)))
+
+
+class MovingRayEvidence:
+    """Actual measured segments with a separate acquisition origin per ray.
+
+    Used only as optional clearing evidence. No extrapolation, missing-return
+    inference or new occupied/free map cells. Current hits veto all crossings.
+    Bounded batches avoid allocating the full cells-by-rays matrix.
+    """
+    def __init__(self, points, origins):
+        points=np.asarray(points,dtype=float).reshape(-1,3)
+        origins=np.asarray(origins,dtype=float).reshape(-1,3)
+        if points.shape!=origins.shape or not np.isfinite(origins).all():
+            raise ValueError('Invalid per-ray acquisition origins')
+        delta=points-origins
+        distance=np.linalg.norm(delta[:,:2],axis=1)
+        valid=np.isfinite(points).all(axis=1)&(distance>.01)&(distance<=5.5)
+        self.points,self.origins=points[valid],origins[valid]
+        self.distance=distance[valid]
+        self.direction=delta[valid]/self.distance[:,None]
+        self.tree=cKDTree(self.points[:,:2])
+        self.anchor=self.origins[:,:2].mean(axis=0) if len(self.origins) else np.zeros(2)
+        self.search_width=.02+float(np.max(np.linalg.norm(
+            self.origins[:,:2]-self.anchor,axis=1),initial=0.))
+        angles=np.arctan2(self.direction[:,1],self.direction[:,0])
+        order=np.argsort(angles)
+        self.sorted_indices=np.tile(order,3)
+        self.sorted_angles=np.concatenate((angles[order]-2*math.pi,angles[order],
+                                           angles[order]+2*math.pi))
+
+    def classify_many(self,xy,low,high,near_ground_plane=None,minimum_crossings=1,
+                      *, report_occlusion=False):
+        xy=np.asarray(xy,dtype=float).reshape(-1,2)
+        low,high=np.asarray(low,dtype=float),np.asarray(high,dtype=float)
+        free=np.zeros(len(xy),dtype=bool);supported=free.copy()
+        if not len(self.points):
+            return (free, supported, np.ones(len(xy), bool)) if report_occlusion else (free, supported)
+        if report_occlusion:
+            occluded = np.zeros(len(xy), dtype=bool)
+        ground=(np.abs(self.points@np.asarray(near_ground_plane[:3])+near_ground_plane[3])
+                if near_ground_plane is not None else None)
+        for cell,indices in enumerate(self.tree.query_ball_point(xy,.025)):
+            if indices:
+                z=self.points[indices,2]
+                supported[cell]=np.any((z>low[cell]+.01)&(z<high[cell]-.005))
+        eligible=np.flatnonzero(~supported&np.isfinite(xy).all(axis=1)&
+                               np.isfinite(low)&np.isfinite(high))
+        for begin in range(0,len(eligible),32):
+            ids=eligible[begin:begin+32]
+            delta=xy[ids]-self.anchor;distance=np.linalg.norm(delta,axis=1)
+            angles=np.arctan2(delta[:,1],delta[:,0])
+            # Any actual crossing direction is inside this widened angular
+            # interval by the triangle inequality. Exact per-ray geometry
+            # below still uses 2 cm; widening only avoids a quadratic search.
+            half=np.arcsin(np.minimum(1.,self.search_width/np.maximum(distance,1.e-12)))+1.e-10
+            half[distance<=self.search_width]=math.pi
+            starts=np.searchsorted(self.sorted_angles,angles-half)
+            ends=np.searchsorted(self.sorted_angles,angles+half,side='right')
+            counts=ends-starts
+            if not counts.sum():continue
+            cells=np.repeat(ids,counts)
+            offsets=np.arange(int(counts.sum()))-np.repeat(np.cumsum(counts)-counts,counts)
+            rays=self.sorted_indices[np.repeat(starts,counts)+offsets]
+            dx=xy[cells,0]-self.origins[rays,0];dy=xy[cells,1]-self.origins[rays,1]
+            projected=dx*self.direction[rays,0]+dy*self.direction[rays,1]
+            across=np.abs(dx*self.direction[rays,1]-dy*self.direction[rays,0])
+            keep=(projected>0.)&(across<=.02+1.e-10)
+            cells,rays,projected,dx,dy=(a[keep] for a in (cells,rays,projected,dx,dy))
+            if not len(cells):continue
+            z=self.origins[rays,2]+self.direction[rays,2]*projected
+            remaining=self.distance[rays]-projected
+            short=remaining<.05;beyond=remaining>.20
+            if ground is not None:
+                below=low[cells]-self.points[rays,2]
+                steep=(np.hypot(dx,dy)<=.15)&(self.direction[rays,2]<-1.)
+                past=(remaining>.02)&(below>.04)
+                travel=remaining*np.hypot(1.,self.direction[rays,2])
+                floor=(ground[rays]<=.045)|((ground[rays]<=.06)&(below>.06)&steep)
+                short[past]&=np.where(floor[past],travel[past]<.05,travel[past]<=.10)
+                beyond[past]|=floor[past]&(travel[past]>.10)
+            blocked=short&(z>low[cells]-.01)&(z<high[cells]+.01)
+            good=beyond&(z>low[cells]+.01)&(z<high[cells]-.01)
+            if minimum_crossings==1:
+                free[cells[good]]=True
+            else:
+                # Repeated samples along one direction are one crossing.
+                directions=np.column_stack((cells[good],
+                    np.rint(np.arctan2(self.direction[rays[good],1],
+                                      self.direction[rays[good],0])/.002),
+                    np.rint(self.direction[rays[good],2]/.002))).astype(np.int64)
+                distinct=np.unique(directions,axis=0)
+                counts=np.bincount(distinct[:,0],minlength=len(xy))
+                free[ids]=counts[ids]>=minimum_crossings
+            free[cells[blocked]]=False
+            if report_occlusion:
+                occluded[cells[blocked]] = True
+        if report_occlusion:
+            return free & ~supported, supported, occluded
+        return free&~supported,supported
 
 
 class RayEvidence:
@@ -420,6 +531,22 @@ class RayEvidence:
         result[cells[np.abs(height)<=.03]]=True
         return result
 
+    def supported_floor_many(self,xy,plane):
+        """Four independent broad floor columns around an existing low cell."""
+        xy=np.asarray(xy,dtype=float).reshape(-1,2)
+        result=np.zeros(len(xy),dtype=bool)
+        floor=self.points[np.abs(self.ground_heights(plane))<=.025]
+        if len(floor)<4:return result
+        _,unique=np.unique(np.floor(floor[:,:2]/.04).astype(np.int64),axis=0,return_index=True)
+        floor=floor[unique]
+        if len(floor)<4:return result
+        distances,ids=cKDTree(floor[:,:2]).query(xy,k=4,distance_upper_bound=.18)
+        valid=np.isfinite(distances).all(axis=1)
+        patches=floor[ids[valid],:2]
+        centered=patches-patches.mean(axis=1,keepdims=True)
+        result[valid]=np.linalg.eigvalsh(np.einsum('nki,nkj->nij',centered,centered)/4.)[:,0]>=.0003
+        return result
+
     @staticmethod
     def bins(keys):
         order=np.argsort(keys)
@@ -479,6 +606,7 @@ class ObstacleMemory:
         self.cells = {}
         self.last_stamp = -math.inf
         self.cleared = 0
+        self.pending_hits = {}
 
     def mark(self, ranges, angle_min, increment, range_min, range_max, pose, stamp):
         """Fast occupied writes; clearing is computed separately from a snapshot."""
@@ -496,11 +624,17 @@ class ObstacleMemory:
         self.last_stamp=stamp
         return True
 
-    def mark_xyz(self,points,pose,stamp):
-        """Remember real 3-D endpoints with height evidence in the same update."""
+    def mark_xyz(self,points,pose,stamp,confirm_new=False):
+        """Require two matching world observations for optional persistent writes.
+
+        Live scans and the native near guard still see the very first return.
+        Existing occupancy always accepts hits immediately, vetoing stale clears.
+        """
         if stamp<=self.last_stamp:return False
         points=np.asarray(points,dtype=float).reshape(-1,3)
         points=points[np.isfinite(points).all(axis=1)]
+        self.pending_hits = ({k:v for k,v in self.pending_hits.items() if stamp-v[0] <= .30}
+                             if confirm_new else {})
         if len(points):
             keys=np.floor(points[:,:2]/self.resolution).astype(np.int64)
             distance=np.sum((points[:,:2]-pose[:2])**2,axis=1)
@@ -514,6 +648,15 @@ class ObstacleMemory:
             for key,point,a,b in zip(keys[starts].tolist(),points[starts].tolist(),
                                      low.tolist(),high.tolist()):
                 key=tuple(key);old=self.cells.get(key)
+                if confirm_new and old is None:
+                    prior = self.pending_hits.get(key)
+                    if prior is None or a > prior[2]+.025 or b < prior[1]-.025:
+                        self.pending_hits[key] = (stamp,a,b)
+                        continue
+                    if stamp-prior[0] < .035:
+                        continue
+                    self.pending_hits.pop(key)
+                    a,b=min(a,prior[1]),max(b,prior[2])
                 # A moving/partly occluded object often ends in one sparse
                 # foot return. Do not replace its measured height volume with
                 # that last 5 cm slice: farther rays can then never intersect

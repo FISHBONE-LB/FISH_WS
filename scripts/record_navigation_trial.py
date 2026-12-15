@@ -12,7 +12,8 @@ import numpy as np
 import rclpy
 from action_msgs.msg import GoalStatusArray
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Odometry, Path as NavPath
+from nav_msgs.msg import Odometry, OccupancyGrid, Path as NavPath
+from map_msgs.msg import OccupancyGridUpdate
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import Imu,LaserScan,PointCloud2
 from tf2_msgs.msg import TFMessage
@@ -119,7 +120,8 @@ def main():
         history['responses'].append([elapsed(), int(m.header.identity.id),
                                      int(m.header.identity.api_id), int(m.header.status.code)]), qos_profile_sensor_data)
     for topic in ('/go2/idle_stand_status', '/safety/motion_diagnostics','/safety/obstacle_memory_status',
-                  '/navigation/controller_diagnostics', '/navigation/trajectory_diagnostics'):
+                  '/navigation/controller_diagnostics', '/navigation/trajectory_diagnostics',
+                  '/unitree/navigation_source/status'):
         node.create_subscription(String, topic, lambda m, t=topic:
             history[t].append([elapsed(), json.loads(m.data)]),
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -137,6 +139,23 @@ def main():
              if math.isfinite(r) and m.range_min <= r <= m.range_max]])
 
     node.create_subscription(LaserScan, '/scan_safety', scan, qos_profile_sensor_data)
+
+    def stream_timing(m,topic):
+        stamp=m.header.stamp.sec+m.header.stamp.nanosec/1.e9
+        age=None if topic==raw_topic else node.get_clock().now().nanoseconds/1.e9-stamp
+        history['stream_timing'].append([elapsed(),topic,stamp,age,
+            getattr(m,'width',getattr(getattr(m,'info',None),'width',0)),len(m.data)])
+    for topic,kind,latched in (
+        (raw_topic,PointCloud2,False),('/cloud_registered_body',PointCloud2,False),
+        ('/mapping/historical_structure',PointCloud2,True),
+        ('/visualization/navigation_structure_voxels',PointCloud2,True),
+        ('/visualization/navigation_live_voxels',PointCloud2,False),
+        ('/traversability/local',OccupancyGrid,True),('/traversability/global',OccupancyGrid,True),
+        ('/global_costmap/costmap_updates',OccupancyGridUpdate,False),
+        ('/local_costmap/costmap_updates',OccupancyGridUpdate,False)):
+        node.create_subscription(kind,topic,lambda m,t=topic:stream_timing(m,t),
+            QoSProfile(depth=1,durability=DurabilityPolicy.TRANSIENT_LOCAL) if latched
+            else qos_profile_sensor_data)
 
     def remembered(m):
         fields={f.name:f for f in m.fields}
@@ -194,7 +213,8 @@ def main():
                 break
             if state['first'] is not None and elapsed()-state['first'] > args.duration:
                 break
-            if state['finished'] is not None and elapsed()-state['finished'] > args.post_terminal:
+            if (not args.capture_without_goal and state['finished'] is not None and
+                    elapsed()-state['finished'] > args.post_terminal):
                 break
     finally:
         result = {'goal_seen':state['first'] is not None, 'state':state,

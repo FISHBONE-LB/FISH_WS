@@ -12,6 +12,38 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from environment_mapper import EnvironmentMapper
 
 class ReferenceWorkerTests(unittest.TestCase):
+    def test_ready_display_bypasses_busy_rebuild_without_scheduling_another_rebuild(self):
+        from unittest.mock import Mock
+        from rclpy.time import Time
+        release=Event();entered=Event()
+        reference=ThreadPoolExecutor(max_workers=1)
+        display=ThreadPoolExecutor(max_workers=1)
+        def busy():
+            entered.set();release.wait(3.)
+            return np.empty((0,3)),np.empty(0)
+        future=reference.submit(busy)
+        points=np.array([[0.,0.,0.],[.08,0.,0.]],dtype=np.float32)
+        node=SimpleNamespace(valid=True,reference_future=future,reference_executor=reference,
+            display_executor=display,display_future=None,display_future_revision=-1,
+            reference_structure_confirmation=False,
+            history_revision=5,history_points=points,history_heights=np.zeros(2),
+            published_structure_revision=-1,last_structure_publish=-1.e30,cloud_rate=2.,
+            poses={},tf=None,frame='map',structure_pub=Mock(),
+            get_clock=lambda:SimpleNamespace(now=lambda:Time(seconds=10)))
+        node.structure_pub.get_subscription_count.return_value=1
+        try:
+            self.assertTrue(entered.wait(1.))
+            EnvironmentMapper.flush_reference_display(node)
+            node.display_future.result(timeout=1.)
+            EnvironmentMapper.flush_reference_display(node)
+            self.assertEqual(node.published_structure_revision,5)
+            node.structure_pub.publish.assert_called_once()
+            self.assertIs(node.reference_future,future)
+            self.assertFalse(future.done())
+            self.assertIsNone(node.display_future)
+        finally:
+            release.set();reference.shutdown();display.shutdown()
+
     def test_one_job_preserves_old_snapshot_while_ingestion_and_latest_revision_continue(self):
         entered=Event();release=Event();calls=[]
         old=np.array([[1.,0.,-.35]],dtype=np.float32);new=old+[.4,0.,0.]
@@ -59,3 +91,68 @@ class ReferenceWorkerTests(unittest.TestCase):
             self.assertIs(calls[1][0],new);self.assertIs(calls[1][1],new_mask)
         finally:
             release.set();executor.shutdown(wait=True,cancel_futures=True)
+
+    def test_display_work_is_bounded_and_does_not_block_input_callbacks(self):
+        from unittest.mock import Mock,patch
+        from rclpy.time import Time
+        entered=Event();release=Event();executor=ThreadPoolExecutor(max_workers=1)
+        points=np.array([[0.,0.,-.35]],dtype=np.float32)
+        def display(p,h,c,limit,structure_confirmed):
+            entered.set();release.wait(2.)
+            return p,h,np.full(len(p),.08)
+        node=SimpleNamespace(display_future=None,display_future_revision=-1,
+            display_executor=executor,reference_structure_confirmation=True,history_revision=5,published_structure_revision=-1,
+            history_heights=np.zeros(1),last_structure_publish=-1.e30,cloud_rate=1.,
+            poses={},tf=None,frame='map',structure_pub=Mock(),
+            get_clock=lambda:SimpleNamespace(now=lambda:Time(seconds=10)))
+        node.structure_pub.get_subscription_count.return_value=1
+        try:
+            with patch('environment_mapper.reference_display_samples',side_effect=display) as build:
+                before=time.monotonic();EnvironmentMapper.publish_structure_async(node,points,1.)
+                self.assertLess(time.monotonic()-before,.2)
+                self.assertTrue(entered.wait(1.))
+                node.history_revision=7
+                for _ in range(5):EnvironmentMapper.publish_structure_async(node,points,1.2)
+                self.assertEqual(build.call_count,1)
+                release.set();node.display_future.result(timeout=2.)
+                EnvironmentMapper.publish_structure_async(node,points,2.)
+                self.assertEqual(node.published_structure_revision,5)
+                self.assertEqual(node.structure_pub.publish.call_count,1)
+                self.assertEqual(node.structure_pub.publish.call_args.args[0].width,1)
+        finally:
+            release.set();executor.shutdown(wait=True,cancel_futures=True)
+
+    def test_hidden_reference_raster_is_not_built_for_driving_view(self):
+        from unittest.mock import Mock,patch
+        from rclpy.time import Time
+        pubs=[Mock() for _ in range(3)]
+        for pub in pubs:pub.get_subscription_count.return_value=0
+        node=SimpleNamespace(parent_launch_pid=0,valid=True,
+            reconcile_keyframes=lambda:None,complete_pending_floor=lambda:None,
+            refresh_keyframe=lambda:None,apply_clear_volumes=lambda:None,
+            clear_reference_from_rays=lambda:None,
+            fallback_pending=None,historical_cloud=lambda:np.empty((0,3)),
+            publish_structure_async=Mock(),map_pub=pubs[0],surface_pub=pubs[1],
+            environment_pub=pubs[2],get_clock=lambda:SimpleNamespace(now=lambda:Time(seconds=10)))
+        with patch('environment_mapper.build_layers') as build:
+            EnvironmentMapper.publish_map(node)
+            build.assert_not_called()
+            node.publish_structure_async.assert_called_once()
+
+    def test_export_builds_metric_raster_when_only_driving_view_was_used(self):
+        import tempfile
+        from std_srvs.srv import Trigger
+        with tempfile.TemporaryDirectory() as directory:
+            points=np.array([[x,y,-.35] for x in np.arange(0.,.8,.025)
+                             for y in np.arange(0.,.8,.025)],dtype=np.float32)
+            node=SimpleNamespace(history_points=points,last_geometry=None,last_layers=None,
+                resolution=.1,min_points=2,max_extent=10.,grid_bounds=None,
+                output_directory=directory,frame='map',scans={1:points},poses={1:None})
+            response=EnvironmentMapper.save(node,Trigger.Request(),Trigger.Response())
+            self.assertTrue(response.success,response.message)
+            self.assertIs(node.last_geometry,points)
+            exported=Path(response.message)
+            self.assertTrue((exported/'map.yaml').is_file())
+            self.assertTrue((exported/'environment.pcd').is_file())
+            elevation=np.load(exported/'elevation.npz')['elevation_m']
+            self.assertTrue(np.isfinite(elevation).any())

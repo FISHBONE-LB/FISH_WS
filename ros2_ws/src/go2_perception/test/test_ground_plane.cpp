@@ -1,10 +1,172 @@
 #include "gtest/gtest.h"
 #include "pointcloud_to_laserscan/ground_plane.hpp"
 #include "pointcloud_to_laserscan/scan_projection.hpp"
+#include "pointcloud_to_laserscan/low_return_confirmation.hpp"
 
 using pointcloud_to_laserscan::estimate_ground;
 using pointcloud_to_laserscan::GroundPlane;
 using pointcloud_to_laserscan::GroundTracker;
+
+namespace
+{
+using Points=std::vector<Eigen::Vector3d>;
+std::vector<bool> confirm(pointcloud_to_laserscan::LowReturnConfirmation & gate,
+  const Points & points,double stamp,bool valid=true,
+  const Eigen::Matrix3d & rotation=Eigen::Matrix3d::Identity(),
+  const Eigen::Vector3d & translation=Eigen::Vector3d::Zero())
+{
+  const GroundPlane floor{rotation.transpose()*Eigen::Vector3d::UnitZ(),
+    .32+translation.z(),true};
+  return gate.keep(points,floor,.10,stamp,rotation,translation,valid);
+}
+}
+
+TEST(LowReturnConfirmation, IsolatedNoiseDoesNotEnterObstacleMemory)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  confirm(gate,{},.935);
+  EXPECT_FALSE(confirm(gate,{{.65,0.,-.215}},1.)[0]);
+  EXPECT_FALSE(confirm(gate,{{.65,.15,-.215}},1.065)[0]);
+  // A small real obstacle is retained on the next distinct scan.
+  EXPECT_TRUE(confirm(gate,{{.65,.15,-.215}},1.13)[0]);
+  EXPECT_TRUE(confirm(gate,{{.65,.15,-.215}},1.195)[0]);
+}
+
+TEST(LowReturnConfirmation, ConnectedLowObjectsAndHigherObjectsAreImmediate)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  confirm(gate,{},.935);
+  auto kept=confirm(gate,{{.65,0.,-.215},{.65,.025,-.215},{.65,.05,-.215},
+    {.8,-.3,-.19},{1.3,0.,-.215},{.5,0.,-.215},{0.,.30,-.215}},1.);
+  for(bool value:kept) {EXPECT_TRUE(value);}
+}
+
+TEST(LowReturnConfirmation, DuplicateReturnsCannotManufactureSpatialSupport)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  confirm(gate,{},.935);
+  auto kept=confirm(gate,Points(100,Eigen::Vector3d(.65,0.,-.215)),1.);
+  for(bool value:kept) {EXPECT_FALSE(value);}
+}
+
+TEST(LowReturnConfirmation, GroundIsUnmodifiedAndNoDataInventsNoPoints)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  EXPECT_TRUE(confirm(gate,{},1.).empty());
+  const Points input{{.65,0.,-.32},{.65,.2,-.25},{.65,-.2,-.215}};
+  const Points original=input;
+  auto kept=confirm(gate,input,1.065);
+  EXPECT_TRUE(kept[0]);EXPECT_TRUE(kept[1]);EXPECT_FALSE(kept[2]);
+  EXPECT_EQ(input,original);
+}
+
+TEST(LowReturnConfirmation, WorldMatchingSurvivesBodyMovementAndTilt)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  confirm(gate,{},.935);
+  const Eigen::Vector3d point(.7,.2,-.215),shift(.006,.002,.001);
+  EXPECT_FALSE(confirm(gate,{point},1.)[0]);
+  const Eigen::Matrix3d rotation=(Eigen::AngleAxisd(.005,Eigen::Vector3d::UnitZ())*
+    Eigen::AngleAxisd(.003,Eigen::Vector3d::UnitY())).toRotationMatrix();
+  EXPECT_TRUE(confirm(gate,{rotation.transpose()*(point-shift)},1.065,true,rotation,shift)[0]);
+}
+
+TEST(LowReturnConfirmation, StalePoseGroundAndScanGapsRetainPositiveEvidence)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  confirm(gate,{},.935);
+  const Points point{{.65,0.,-.215}};
+  EXPECT_FALSE(confirm(gate,point,1.)[0]);
+  EXPECT_TRUE(confirm(gate,point,1.065,false)[0]);
+  EXPECT_TRUE(confirm(gate,point,1.13)[0]);  // First frame after reset is immediate.
+  EXPECT_TRUE(confirm(gate,point,1.40)[0]);
+  EXPECT_TRUE(confirm(gate,point,1.40)[0]);
+  EXPECT_TRUE(confirm(gate,point,1.30)[0]);
+  gate.reset();
+  EXPECT_TRUE(confirm(gate,point,2.)[0]);
+}
+
+TEST(LowReturnConfirmation, LocalizationJumpDoesNotHideAnObstacle)
+{
+  pointcloud_to_laserscan::LowReturnConfirmation gate;
+  confirm(gate,{},.935);
+  const Points point{{.65,0.,-.215}};
+  EXPECT_FALSE(confirm(gate,point,1.)[0]);
+  EXPECT_TRUE(confirm(gate,point,1.065,true,Eigen::Matrix3d::Identity(),{.25,0.,0.})[0]);
+}
+
+TEST(LowReturnConfirmation, BrakingEnvelopeAdmitsNewLowObstacleDuringFastTravelOrTurn)
+{
+  const Points point{{.65,0.,-.215}};
+  pointcloud_to_laserscan::LowReturnConfirmation travel,turn;
+  confirm(travel,{},1.);
+  EXPECT_TRUE(confirm(travel,point,1.065,true,Eigen::Matrix3d::Identity(),{.05,0.,0.})[0]);
+  confirm(turn,{},1.);
+  const Eigen::Matrix3d rotation=Eigen::AngleAxisd(.08,Eigen::Vector3d::UnitZ()).toRotationMatrix();
+  EXPECT_TRUE(confirm(turn,point,1.065,true,rotation)[0]);
+}
+
+namespace
+{
+using History = pointcloud_to_laserscan::FrontLowReturnHistory;
+using Hits = std::vector<History::Point>;
+Hits persistent(History & gate, Hits hits, double stamp, bool valid = true,
+  double dx = 0., double age = .06)
+{
+  gate.filter(hits, GroundPlane{Eigen::Vector3d::UnitZ(), .32, true},
+    .10, stamp, Eigen::Matrix3d::Identity(), {dx, 0., 0.}, valid, age);
+  return hits;
+}
+}
+
+TEST(FrontLowReturnHistory, IntermittentClustersAndDuplicatesCannotBecomeLastingObstacles)
+{
+  History gate;
+  const Hits group{{.62f, -.02f, -.215f}, {.63f, 0.f, -.211f}, {.64f, .02f, -.214f}};
+  for (int i = 0; i < 70; ++i) {
+    auto hits = i % 7 < 2 ? group : Hits{};
+    EXPECT_TRUE(persistent(gate, hits, i * .065).empty());
+  }
+  EXPECT_TRUE(persistent(gate, Hits(80, group.front()), 5.).empty());
+  EXPECT_TRUE(persistent(gate, group, 5.).empty());
+  EXPECT_TRUE(persistent(gate, group, 5.065).empty());
+  EXPECT_EQ(persistent(gate, group, 5.13), group);
+}
+
+TEST(FrontLowReturnHistory, PersistentLowObjectSurvivesOneMissAndMovingSensor)
+{
+  History gate;
+  EXPECT_TRUE(persistent(gate, {{.76f, 0.f, -.215f}}, 1.).empty());
+  EXPECT_TRUE(persistent(gate, {{.71f, 0.f, -.215f}}, 1.066, true, .05).empty());
+  EXPECT_TRUE(persistent(gate, {}, 1.132, true, .10).empty());
+  const Hits current{{.61f, 0.f, -.215f}};
+  EXPECT_EQ(persistent(gate, current, 1.198, true, .15), current);
+  EXPECT_TRUE(persistent(gate, {}, 1.264, true, .20).empty());
+}
+
+TEST(FrontLowReturnHistory, KeepsNearBodySidesTallObjectFeetAndDistantPoints)
+{
+  History gate;
+  const Hits real{{.49f, 0.f, -.215f}, {.65f, .50f, -.215f}, {.65f, -.50f, -.215f},
+    {.65f, 0.f, -.215f}, {.70f, 0.f, -.19f}, {1.2f, .04f, -.215f}, {-.6f, 0.f, -.215f}};
+  EXPECT_EQ(persistent(gate, real, 1.), real);
+}
+
+TEST(FrontLowReturnHistory, StalePoseOrGroundNeverDropsPositiveEvidenceOrCarriesOldVotes)
+{
+  History gate;
+  const Hits hits{{.67f, .01f, -.215f}};
+  EXPECT_TRUE(persistent(gate, hits, 1.).empty());
+  EXPECT_TRUE(persistent(gate, hits, 1.065).empty());
+  EXPECT_EQ(persistent(gate, hits, 1.13, false), hits);
+  EXPECT_TRUE(persistent(gate, hits, 1.195).empty());
+  EXPECT_EQ(persistent(gate, hits, 1.26, true, 0., .5), hits);
+  EXPECT_TRUE(persistent(gate, hits, 1.325).empty());
+  EXPECT_TRUE(persistent(gate, hits, 1.39).empty());
+  EXPECT_TRUE(persistent(gate, hits, 1.68).empty());
+  EXPECT_TRUE(persistent(gate, hits, 1.745).empty());
+  EXPECT_TRUE(persistent(gate, hits, 1.81, true, .30).empty());
+}
 
 TEST(ScanProjection, NativeFrontSelfMaskRetainsActualFrontAndSideObstacles)
 {

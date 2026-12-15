@@ -4,6 +4,9 @@
 !.env.example
 *.pem
 *.key
+# Local enrolled faces; keep only the enrollment instructions in source control.
+/go2_jiaohu/data/faces/**
+!/go2_jiaohu/data/faces/README.md
 /.aws/
 /.agents/
 /.codex/

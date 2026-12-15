@@ -20,6 +20,7 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+from go2_navigation.terrain_profiles import LIO_MAX_LINEAR_SPEED, LIO_MAX_YAW_RATE
 from go2_navigation.runtime_guard import conflicting_navigation_processes
 from go2_navigation.safety_geometry import collision_monitor_parameters
 from go2_perception.unitree_cloud import TRANSLATION
@@ -192,8 +193,8 @@ def launch_stack(context):
         "cmd_vel_timeout": LaunchConfiguration("cmd_vel_timeout"),
         "cmd_vel_topic": "/cmd_vel_guarded",
         # Match the checked controller/smoother yaw limit end to end.
-        "max_angular_command": "1.4",
-        "max_linear_command": "0.80",
+        "max_angular_command": str(LIO_MAX_YAW_RATE),
+        "max_linear_command": str(LIO_MAX_LINEAR_SPEED),
         "localization_guard_enabled": "true",
         "localization_valid_topic": "/lio/localization_valid",
     }, condition=IfCondition(LaunchConfiguration("enable_go2_base")))
@@ -325,6 +326,8 @@ def launch_stack(context):
         "cloud_max_height": LaunchConfiguration("cloud_max_height"),
         "scan_period": scan_period,
         **({
+            "observed_clearance_in_intensities": "true",
+            "confirm_low_returns": "true",
             "scan_mirror_topic": "/scan_safety",
             "obstacle_mirror_topic": "/obstacles/raw",
             "ground_mirror_topic": "/perception/raw_ground_plane",
@@ -337,6 +340,7 @@ def launch_stack(context):
         "cloud_topic": "/livox/lidar",
         "projection_cloud_topic": "/livox/lidar",
         "scan_topic": "/scan_safety",
+        "observed_clearance_in_intensities": "true",
         "obstacle_points_topic": "/obstacles/raw",
         "ground_plane_topic": "/perception/raw_ground_plane",
         "ground_pose_topic": "/Odometry_validated",
@@ -359,6 +363,7 @@ def launch_stack(context):
         "mapping_mode": "true",
         "terrain_mode": LaunchConfiguration("terrain_mode"),
         "lio_mode": "true",
+        "use_obstacle_memory": LaunchConfiguration("use_obstacle_memory"),
         "lidar_source": source,
         "sensor_x": sensor_x,
         "controller_mode": LaunchConfiguration("controller_mode"),
@@ -368,6 +373,7 @@ def launch_stack(context):
     scan_gate = Node(
         package="go2_lio_navigation", executable="scan_safety_gate.py",
         name="scan_safety_gate", output="screen",
+        additional_env={"OPENBLAS_NUM_THREADS":"1","OMP_NUM_THREADS":"1"},
         condition=IfCondition(LaunchConfiguration("enable_nav2")),
         parameters=[{"use_sim_time": use_sim_time,
                      "nav_params": LaunchConfiguration("nav_params"),
@@ -375,12 +381,15 @@ def launch_stack(context):
                      "motion_enabled": ParameterValue(LaunchConfiguration("enable_go2_base"),
                                                        value_type=bool),
                      "unitree_near_required": True,
+                     "memory_required": ParameterValue(LaunchConfiguration("use_obstacle_memory"),value_type=bool),
                      "raw_sensor_x": sensor_x_parameter}],
     )
     obstacle_memory = Node(
         package="go2_lio_navigation", executable="obstacle_memory.py",
         name="obstacle_memory", output="screen",
-        condition=IfCondition(LaunchConfiguration("enable_nav2")),
+        condition=IfCondition(PythonExpression([
+            "'",LaunchConfiguration("enable_nav2"),"'.lower() == 'true' and '",
+            LaunchConfiguration("use_obstacle_memory"),"'.lower() == 'true'"])),
         parameters=[{"use_sim_time": use_sim_time,"body_frame":"base_link_3d",
                      "lidar_source": source,
                      "global_navigation_resolution": 0.04}],
@@ -454,6 +463,8 @@ def generate_launch_description():
         DeclareLaunchArgument("enable_terrain", default_value="true"),
         DeclareLaunchArgument("enable_environment_mapping", default_value="true"),
         DeclareLaunchArgument("enable_nav2", default_value="true"),
+        DeclareLaunchArgument("use_obstacle_memory", default_value=PythonExpression([
+            "'true' if '", LaunchConfiguration("lidar_source"), "' == 'unitree' else 'false'"])),
         DeclareLaunchArgument(
             "controller_mode", default_value="dwb", choices=["dwb", "mppi"]),
         DeclareLaunchArgument("nav2_log_level", default_value="warn"),

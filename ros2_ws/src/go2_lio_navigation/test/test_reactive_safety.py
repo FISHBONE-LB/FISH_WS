@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import sys
 import unittest
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from turn_clearance import braking_horizon, braking_speed_scale, turn_is_clear
@@ -16,6 +17,119 @@ spec.loader.exec_module(module)
 
 
 class ReactiveSafetyTests(unittest.TestCase):
+    def test_checked_alternate_keeps_requested_curve_without_amplification(self):
+        for sign in (-1.,1.):
+            requested=(.40,0.,sign*.60)
+            bounded=(.32,0.,sign*.36)
+            curve=module.SafetyRecoveryRamp.same_arc(requested,bounded)
+            np.testing.assert_allclose(curve,(.24,0.,sign*.36))
+            self.assertTrue(all(abs(v)<=abs(b)+1.e-9 for v,b in zip(curve,bounded)))
+        self.assertEqual(module.SafetyRecoveryRamp.same_arc((.4,0.,.7),(.2,0.,0.)),(0.,0.,0.))
+
+    def test_exact_walking_boundary_is_checked_before_dropping_below_gait(self):
+        # 0.22 m/s needs 8.19 cm, the previous step of 0.255 needs 9.99 cm.
+        self.assertAlmostEqual(braking_speed_scale([(.49,0.)],.30,0.,0.,.40,.20),.22/.30)
+        self.assertLess(braking_speed_scale([(.48,0.)],.30,0.,0.,.40,.20),.22/.30)
+        self.assertEqual(braking_speed_scale([(.39,0.)],.30,0.,0.,.40,.20),0.)
+
+    def test_blocked_pivot_ramp_only_reports_matching_direction(self):
+        evidence=module.RejectedGaitEvidence()
+        plan=(0.,0.,.9)
+        self.assertFalse(evidence.observe(1.,plan,(0.,0.,.25)))
+        self.assertFalse(evidence.observe(1.05,plan,(0.,0.,-.25)))
+        self.assertFalse(evidence.observe(1.06,plan,(0.,0.,0.)))
+        self.assertFalse(evidence.observe(1.07,plan,(.1,0.,.3)))
+        self.assertTrue(evidence.observe(1.1,plan,(0.,0.,.35)))
+
+    def test_unpublished_scan_checks_do_not_advance_or_consume_ramp(self):
+        ramp = module.SafetyRecoveryRamp(1., 2.)
+        ramp.apply((0., 0., 0.), 1., True)
+        for t in (1.005, 1.012, 1.018):
+            ramp.preview((.4, 0., .7), t, True)
+        command, armed = ramp.preview((.4, 0., .7), 1.020, True)
+        np.testing.assert_allclose(command, [.02, 0., .04])
+        self.assertEqual(ramp.previous, (0., 0., 0.))
+        ramp.commit(command, 1.020, armed)
+        np.testing.assert_allclose(ramp.apply((0., 0., 0.), 1.021, True), [0., 0., 0.])
+
+    def test_rejection_needs_distinct_scans_and_corresponding_plan(self):
+        evidence = module.RejectedGaitEvidence()
+        gait = (.24, 0., -.70)
+        self.assertFalse(evidence.observe(1., gait, gait))
+        self.assertFalse(evidence.observe(1., gait, gait))
+        self.assertFalse(evidence.observe(1.07, gait, (0., 0., -.70)))
+        self.assertTrue(evidence.observe(1.13, gait, gait))
+        self.assertFalse(evidence.observe(2., gait, gait))
+
+    def test_reject_ramp_only_if_full_plan_also_fails_on_distinct_scans(self):
+        evidence = module.RejectedGaitEvidence()
+        plan, ramp = (.4, 0., 0.), (.1, 0., 1.4)
+        self.assertFalse(evidence.observe(1., plan, ramp))
+        self.assertFalse(evidence.observe(1.1, plan, ramp, plan_blocked=True))
+        self.assertFalse(evidence.observe(1.1, plan, ramp, plan_blocked=True))
+        self.assertFalse(evidence.observe(1.15, plan, (-.1,0.,0.), plan_blocked=True))
+        self.assertFalse(evidence.observe(1.16, plan, ramp))
+        self.assertTrue(evidence.observe(1.2, plan, ramp, plan_blocked=True))
+
+    def test_checked_gait_dip_is_bounded_and_cannot_rearm_on_chatter(self):
+        window=module.GaitTransitionWindow()
+        for t in np.arange(0.,.22,.02):
+            self.assertFalse(window.eligible(.3,float(t),True,.3))
+        self.assertTrue(window.eligible(.20,.22,True,.3))
+        self.assertTrue(window.eligible(.19,.28,True,.20))
+        self.assertFalse(window.eligible(.23,.30,True,.19))
+        self.assertFalse(window.eligible(.19,.35,True,.23))
+        # A sustained recovery is required before another short dip.
+        for t in (.36,.38,.40,.42,.44,.46,.48):window.eligible(.3,t,True,.3)
+        self.assertTrue(window.eligible(.20,.50,True,.3))
+        self.assertFalse(window.eligible(.20,.52,False,.20))
+        self.assertFalse(window.eligible(.20,.54,True,.20))
+        for t in (.56,.58,.60,.62,.64,.66,.68):window.eligible(.3,t,True,.3)
+        self.assertFalse(window.eligible(.13,.70,True,.3))
+        self.assertFalse(window.eligible(.20,.72,True,.13))
+
+    def test_gait_transition_requires_actual_walking_and_fresh_continuous_checks(self):
+        window=module.GaitTransitionWindow()
+        for t in np.arange(0.,.22,.02):window.eligible(.3,float(t),True,.1)
+        self.assertFalse(window.eligible(.20,.22,True,.1))
+        for t in np.arange(.24,.40,.02):window.eligible(.3,float(t),True,.3)
+        self.assertFalse(window.eligible(.20,.60,True,.3))
+        for t in np.arange(.62,.80,.02):window.eligible(.3,float(t),True,.3)
+        self.assertFalse(window.eligible(0.,.80,True,.3))
+        self.assertFalse(window.eligible(.20,.82,True,0.))
+
+    def test_floor_visibility_uses_only_measured_free_bins_from_one_scan(self):
+        from types import SimpleNamespace
+        scan=SimpleNamespace(header=SimpleNamespace(frame_id='base_link'),angle_min=-math.pi,
+                             angle_increment=math.pi/90.,range_min=.1,range_max=5.,
+                             ranges=[math.inf]*181,intensities=[-2.]*181)
+        rays=module.measured_floor_rays(scan)
+        self.assertTrue(module.reverse_space_observed(rays,.38,.175,.6))
+        scan.ranges=[1.]*181  # Obstacle height metadata is never floor clearance.
+        self.assertFalse(module.measured_floor_rays(scan))
+        scan.ranges=[math.nan]*181
+        self.assertFalse(module.measured_floor_rays(scan))
+        scan.ranges=[math.inf]*181;scan.intensities=[2.]*181
+        self.assertFalse(module.measured_floor_rays(scan))
+        scan.intensities=[-10.]*181
+        self.assertFalse(module.measured_floor_rays(scan))
+        scan.intensities=[-2.]
+        self.assertFalse(module.measured_floor_rays(scan))
+        scan.intensities=[-2.]*181;scan.header.frame_id='wrong'
+        self.assertFalse(module.measured_floor_rays(scan))
+
+    def test_reverse_requires_broad_finite_rear_observation(self):
+        points=[(-2.,2.*math.tan(-.7+i*.02)) for i in range(71)]
+        self.assertTrue(module.reverse_space_observed(points,.38,.175,.8))
+        self.assertFalse(module.reverse_space_observed([],.38,.175))
+        self.assertFalse(module.reverse_space_observed([(-2.,0.)],.38,.175))
+        self.assertFalse(module.reverse_space_observed([(float('inf'),0.)],.38,.175))
+        missing=[p for p in points if abs(math.atan2(p[1],-p[0]))>=.15]
+        self.assertFalse(module.reverse_space_observed(missing,.38,.175))
+        near=[(x*.3,y*.3) for x,y in points]
+        self.assertTrue(module.reverse_space_observed(near,.38,.175,.15))
+        self.assertFalse(module.reverse_space_observed(near,.38,.175,.8))
+
     def test_different_height_static_returns_do_not_become_an_incoming_face(self):
         guard=module.ClosingApproach()
         for i,height in enumerate((.8,.45,.15)):
@@ -212,14 +326,62 @@ class ReactiveSafetyTests(unittest.TestCase):
         close=module.close_clearance_scale([(.60,0.)],0.,0.,1.2,.45,.27)
         inside=module.close_clearance_scale([(.45,.28)],0.,0.,1.2,.45,.27)
         self.assertEqual(far,1.)
-        self.assertGreater(close,.65/1.2)
+        self.assertGreater(close,.70/1.2)
         self.assertLess(close,.80/1.2)
-        self.assertAlmostEqual(inside,.65/1.2)
+        self.assertAlmostEqual(inside,.70/1.2)
+
+    def test_caution_preview_and_slew_match_feedback_and_reset_on_stale_or_stop(self):
+        ahead=[(1.,.25),(1.,-.25)]
+        self.assertEqual(module.close_clearance_scale(ahead,.8,0.,0.,.38,.175),1.)
+        preview=module.anticipated_clearance_limits(ahead,.38,.175,.8,0.,0.)
+        self.assertGreaterEqual(preview[0],.4);self.assertLess(preview[0],.55)
+        self.assertEqual(module.anticipated_clearance_limits([(-.2,.25)],.38,.175,.8,0.,0.)[0],.9)
+        envelope=module.SmoothCautionLimits()
+        self.assertEqual(envelope.update((.8,1.4),1.,.8,1.4),(.8,1.4))
+        value=envelope.update((.4,.7),1.05,.8,1.4)
+        self.assertAlmostEqual(value[0],.77);self.assertAlmostEqual(value[1],1.34)
+        for i in range(2,21):
+            new=envelope.update((.4,.7),1.+i*.05,*value)
+            self.assertGreaterEqual(new[0],value[0]-.0300001)
+            self.assertGreaterEqual(new[0],.4);self.assertLessEqual(new[0],value[0]);value=new
+        self.assertEqual(value[0],.4)
+        self.assertAlmostEqual(envelope.update((.8,1.4),2.05,.4,.7)[0],.4225)
+        self.assertEqual(envelope.update((.4,.7),3.,.8,1.4)[0],.4)
+        self.assertEqual(envelope.update((.4,.7),3.05,0.,0.)[0],.4)
+        self.assertEqual(envelope.update((.4,.7),3.1,.8,1.4,False)[0],.4)
+
+    def test_extra_speed_requires_clearance_for_walking_and_pivots(self):
+        for gap, speed in ((.10, .4), (.35, .8), (.45, .85), (.55, .9)):
+            points = [(.20, .175 + gap)]
+            self.assertAlmostEqual(.9 * module.close_clearance_scale(
+                points, .9, 0., 0., .38, .175), speed)
+            self.assertAlmostEqual(module.anticipated_clearance_limits(
+                points, .38, .175, 0., 0., 0.)[0], speed)
+        for gap, rate in ((.06, .7), (.20, 1.4), (.30, 1.475), (.40, 1.55)):
+            points = [((.38**2 + .175**2)**.5 + gap, 0.)]
+            for yaw in (-1.55, 1.55):
+                self.assertAlmostEqual(abs(yaw) * module.close_clearance_scale(
+                    points, 0., 0., yaw, .38, .175), rate)
+                self.assertAlmostEqual(module.anticipated_clearance_limits(
+                    points, .38, .175, 0., 0., yaw, True)[1], rate)
+
+    def test_soft_caution_preserves_previous_close_limits_without_amplifying_slow_commands(self):
+        for gap,speed in ((.05,.40),(.10,.40),(.15,.48),(.20,.56),(.25,.64),(.30,.72),(.35,.80)):
+            points=[(.20,.175+gap)]
+            self.assertAlmostEqual(.8*module.close_clearance_scale(points,.8,0.,0.,.38,.175),speed)
+            for vx in (0.,.22,.40,.80):
+                for wz in (-1.4,0.,1.4):
+                    ratio=module.close_clearance_scale(points,vx,0.,wz,.38,.175)
+                    self.assertGreaterEqual(ratio,.5)
+                    self.assertLessEqual(ratio,1.)
+            self.assertEqual(module.close_clearance_scale(points,.22,0.,0.,.38,.175),1.)
+        # Soft caution never overrides the independent emergency stop.
+        self.assertEqual(braking_speed_scale([(.20,0.)],.4,0.,0.,.38,.175,.05),0.)
 
     def test_moderate_passing_gap_can_walk_faster_than_the_narrow_corridor(self):
         narrow = .55*module.close_clearance_scale([(.2,.35)], .55, 0., 0., .45, .27)
         moderate = .55*module.close_clearance_scale([(.2,.47)], .55, 0., 0., .45, .27)
-        self.assertAlmostEqual(narrow,.26)
+        self.assertAlmostEqual(narrow,.40)
         self.assertGreater(moderate,.40)
 
     def test_yaw_reversal_during_caution_does_not_restart_the_forward_gait(self):
@@ -275,9 +437,9 @@ class ReactiveSafetyTests(unittest.TestCase):
         self.assertTrue(module.stop_zone_clear(points))
         guard = module.ClosingApproach();guard.observe(points, 10.)
         self.assertEqual(guard.scale(.3, 10.05), 1.)
-        safe_speed=.3*module.close_clearance_scale(points,.3,0.,0.)
+        safe_speed=.8*module.close_clearance_scale(points,.8,0.,0.)
         self.assertGreaterEqual(safe_speed,.22,'Soft caution must not prevent a stable gait')
-        self.assertLess(safe_speed,.3)
+        self.assertAlmostEqual(safe_speed,.4)
         self.assertEqual(braking_speed_scale(points,safe_speed,0.,0.,.51,.33,.05), 1.)
 
     def test_35cm_body_passes_50cm_corridor_but_stops_for_crossing_person(self):

@@ -1392,7 +1392,10 @@ class MainControlPanel(QWidget):
         self.right_panel.analysis_widget.hide()
         self.right_panel.refresh_btn.hide()
         self._follow_controls.show()
-        session = PersonFollowSession(self.right_panel.depth_widget,self)
+        # Inspection may opt into a color/lock adapter; interaction keeps its
+        # existing wide-IR session and the same lifecycle/ownership controls.
+        session_factory = getattr(self, '_follow_session_factory', None) or PersonFollowSession
+        session = session_factory(self.right_panel.depth_widget,self)
         self._follow_session = session
         session.status_changed.connect(self._on_follow_status)
         session.state_changed.connect(self._follow_controls.set_state)

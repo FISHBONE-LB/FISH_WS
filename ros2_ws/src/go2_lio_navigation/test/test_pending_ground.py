@@ -18,6 +18,34 @@ class PendingGroundTests(unittest.TestCase):
         node.measured_floor=lambda p,s,f:EnvironmentMapper.measured_floor(node,p,s,f)
         return node,stamp
 
+    def test_late_native_plane_filters_only_supported_echo_and_remaps_pending_indices(self):
+        node,stamp = self.fixture()
+        frame = 'unitree_lidar_aligned'
+        raw = np.array([[x,y,-.35] for x in [-.06,.06] for y in [-.06,.06]] +
+                       [[0.,0.,-.27],[.02,.02,-.24]])
+        node.reference_structure_confirmation = True
+        node.overlapping_floor_tolerance = .10
+        node.ground_extrinsics[('body',frame)] = np.eye(4)
+        plane = PoseStamped()
+        plane.header.frame_id = 'body'
+        plane.pose.position.z = -.35
+        plane.pose.orientation.w = 1.
+        node.ground_planes[stamp] = plane
+        node.pending_floor[3] = [(stamp,frame,raw,np.arange(6)),
+                                 (stamp+1,frame,raw[:1],np.array([6]))]
+        node.world_cache = {}
+        node.world_origin_cache = {}
+        node.scans = {3:np.vstack((raw,raw[:1]))}
+        node.scan_origins = {3:np.zeros((7,3))}
+        node.scan_ground[3] = np.zeros(7,dtype=bool)
+        for name in ('measured_heights','reference_echo_mask','remove_reference_points'):
+            setattr(node,name,getattr(EnvironmentMapper,name).__get__(node))
+        EnvironmentMapper.complete_pending_floor(node)
+        np.testing.assert_array_equal(node.scan_ground[3],[1,1,1,1,0,0])
+        np.testing.assert_allclose(node.scans[3][4],raw[5])
+        self.assertEqual(len(node.scan_origins[3]),6)
+        self.assertEqual(node.pending_floor[3][0][3].tolist(),[5])
+
     def test_late_plane_updates_only_its_original_selected_indices(self):
         node,stamp=self.fixture();original=node.scan_ground[3]
         EnvironmentMapper.complete_pending_floor(node)

@@ -19,20 +19,28 @@ def braking_horizon(vx, vy, wz, scan_age=0., reaction=.25,
     return max(0., scan_age)+reaction+.5*stop_time
 
 
-def braking_speed_scale(points, vx, vy, wz, half_length, half_width, scan_age=0.):
-    # Check the exact gait floor when the next discrete scale would skip it.
-    # A command already below the floor may be an ordinary acceleration ramp.
-    floor = 0.
-    if math.hypot(vx, vy) < .01:
-        floor = MINIMUM_TURN_SPEED / max(MINIMUM_TURN_SPEED, abs(wz))
-    for ratio in (1., .85, .70, .55, .40, .25):
-        ratio = max(ratio, floor)
+def braking_ratios(vx, vy, wz, minimum_translation=.22):
+    """Include the exact gait boundary without ever rounding a command up."""
+    speed = math.hypot(vx, vy)
+    pivot = speed < .01
+    boundary = (MINIMUM_TURN_SPEED / max(MINIMUM_TURN_SPEED, abs(wz))
+                if pivot else minimum_translation / speed)
+    ratios = (1., .85, .70, .55, .40, .25)
+    if 0. < boundary < 1. and boundary not in ratios:
+        ratios = sorted((*ratios, boundary), reverse=True)
+    for ratio in ratios:
+        yield ratio
+        if pivot and ratio <= boundary:
+            break
+
+
+def braking_speed_scale(points, vx, vy, wz, half_length, half_width, scan_age=0.,
+                        minimum_translation=.22):
+    for ratio in braking_ratios(vx, vy, wz, minimum_translation):
         x, y, angular = ratio*vx, ratio*vy, ratio*wz
         horizon = braking_horizon(x, y, angular, scan_age)
         if turn_is_clear(points, x, y, angular, half_length, half_width, horizon):
             return ratio
-        if ratio == floor:
-            break
     return 0.
 
 

@@ -75,6 +75,44 @@ def voxel_filter(points, leaf, return_indices=False, prefer=None):
     return (points[indices],valid[indices]) if return_indices else points[indices]
 
 
+def reference_floor_echoes(points, heights, floor, upper=.10):
+    """Prevent sub-threshold floor echoes becoming raised by a lower historical fit.
+
+    Use only the acquisition plane and nearby, distinct measured floor columns.
+    Do not create floor or free space, or touch the live perception cloud.
+    """
+    discard = np.zeros(len(points), dtype=bool)
+    if heights is None or floor is None:
+        return discard
+    candidates = np.flatnonzero((heights > 0.) & (heights < min(upper, .10) - 1.e-6)
+                                & ~floor)
+    if not len(candidates):
+        return discard
+    xy = points[floor, :2]
+    if len(xy) < 4:
+        return discard
+    first = _first_xy_columns(xy, .05)
+    xy = xy[first]
+    if len(xy) < 4:
+        return discard
+    d, indices = cKDTree(xy).query(points[candidates, :2], k=8, distance_upper_bound=.22)
+    observed = np.isfinite(d)
+    ok = observed.sum(axis=1) >= 4
+    if not ok.any():
+        return discard
+    # A single scan line can contain the four nearest returns. Include
+    # adjacent lines within the same radius, without extrapolating a floor.
+    valid = observed[ok, :, None]
+    count = valid.sum(axis=1)
+    patch = xy[np.minimum(indices[ok], len(xy)-1)]
+    mean = (patch * valid).sum(axis=1) / count
+    patch = (patch - mean[:,None,:]) * valid
+    covariance = np.einsum('nki,nkj->nij', patch, patch) / count[:,:,None]
+    broad = np.linalg.eigvalsh(covariance)[:, 0] >= .0002
+    discard[candidates[ok][broad]] = True
+    return discard
+
+
 def reference_self_keep(body_points, heights, front_boundary=.19, ground_tolerance=.05):
     """Match the projector's acquisition-body mask, retaining measured ground.
 
@@ -89,14 +127,15 @@ def reference_self_keep(body_points, heights, front_boundary=.19, ground_toleran
     return ~own | ground
 
 
-def confirmed_reference_selection(points, ground, origins, selected, near_radius=1., baseline=.20):
+def confirmed_reference_selection(points, ground, origins, selected, near_radius=1., baseline=.20,
+                                  return_low_confirmation=False, precise=None):
     """Confirm near-body structure in world voxels using actual viewing origins.
 
     Far observations, measured ground and translated corroborating views are
     retained. Missing provenance retains geometry. This is static-reference
     admission, never a free-space test or a change to live obstacle sensing.
     """
-    if not len(points):return selected
+    if not len(points):return (selected,selected) if return_low_confirmation else selected
     keys=np.floor(points/.08).astype(np.int64)
     low=keys.min(axis=0);extent=keys.max(axis=0)-low+1
     if int(extent[0])*int(extent[1])*int(extent[2])<=np.iinfo(np.int64).max:
@@ -113,7 +152,101 @@ def confirmed_reference_selection(points, ground, origins, selected, near_radius
     minimum=np.minimum.reduceat(np.where(unknown[:,None],np.inf,origins)[order],starts,axis=0)
     maximum=np.maximum.reduceat(np.where(unknown[:,None],-np.inf,origins)[order],starts,axis=0)
     translated=np.max(maximum-minimum,axis=1)>=baseline
-    return selected[(trusted|translated)[inverse[selected]]]
+    if return_low_confirmation:
+        # Use physical separation, not quantized observer bins: tiny origin
+        # jitter across a bin edge must not manufacture an independent view.
+        # A floor sample in the same 8 cm voxel is not corroboration
+        # for a low obstacle. Only compare actual structure endpoints.
+        valid = ~(ground | unknown)
+        minimum=np.minimum.reduceat(np.where(valid[:,None],origins,np.inf)[order],starts,axis=0)
+        maximum=np.maximum.reduceat(np.where(valid[:,None],origins,-np.inf)[order],starts,axis=0)
+        span=np.max(maximum-minimum,axis=1)>=baseline
+        axis=np.argmax(maximum-minimum,axis=1)
+        safe=np.where(unknown[:,None],0.,origins)
+        projection=safe[np.arange(len(points)),axis[inverse]]
+        lo=minimum[np.arange(len(starts)),axis]
+        hi=maximum[np.arange(len(starts)),axis]
+        indices=np.arange(len(points))
+        first=np.minimum.reduceat(np.where(valid & (projection==lo[inverse]),
+            indices,len(points))[order],starts)
+        last=np.minimum.reduceat(np.where(valid & (projection==hi[inverse]),
+            indices,len(points))[order],starts)
+        first=np.minimum(first,len(points)-1)
+        last=np.minimum(last,len(points)-1)
+        # A drifting return can traverse one whole voxel while the robot
+        # moves. Require all three locations to agree within 6 cm in 3-D.
+        span &= np.linalg.norm(points[first]-points[last],axis=1)<=.06
+        from_first = np.linalg.norm(points-points[first[inverse]],axis=1)
+        from_last = np.linalg.norm(points-points[last[inverse]],axis=1)
+        middle=(valid & span[inverse] &
+                (np.linalg.norm(safe-safe[first[inverse]],axis=1)>=.10-1.e-6) &
+                (np.linalg.norm(safe-safe[last[inverse]],axis=1)>=.10-1.e-6) &
+                (from_first <= .06) & (from_last <= .06))
+        third=np.logical_or.reduceat(middle[order],starts)
+        if precise is not None:
+            # A multi-minute session supplies many opportunities for
+            # unrelated low returns to fall in one 8 cm bucket. Record
+            # which selected endpoints have a tighter three-view match.
+            compact = middle & (from_first <= .03) & (from_last <= .03)
+            tight = np.logical_or.reduceat(compact[order], starts)
+            tight &= np.linalg.norm(points[first] - points[last], axis=1) <= .03
+            group = inverse[selected]
+            precise[selected] = tight[group] & (from_first[selected] <= .03) & (from_last[selected] <= .03)
+    kept=selected[(trusted|translated)[inverse[selected]]]
+    if return_low_confirmation:
+        stable=selected[ground[selected] | unknown[selected] | third[inverse[selected]]]
+        return kept,stable
+    return kept
+
+
+def _first_xy_columns(points, spacing):
+    # One integer sort per local patch. Map coordinates fit in signed
+    # 32-bit cell indices even at the finest reference spacing.
+    xy = np.floor(points[:, :2] / spacing).astype(np.int64)
+    return np.unique((xy[:,0] << 32) | (xy[:,1] & 0xffffffff), return_index=True)[1]
+
+
+def isolated_floor_returns(points, heights, keep):
+    """Only ambiguous low speckles over a broad measured patch need extra votes."""
+    ids = np.flatnonzero(keep & (heights >= .10-1.e-6) & (heights <= .13))
+    if not len(ids):
+        return ids
+    raised = points[keep & (~np.isfinite(heights) | (heights > .05))]
+    # Count distinct horizontal columns. Protect connected objects as
+    # well as any vertical return above the thin band (e.g. a chair leg).
+    first = _first_xy_columns(raised, .08)
+    tree = cKDTree(raised[first, :2])
+    dist, neighbours = tree.query(points[ids,:2], k=3, distance_upper_bound=.18)
+    connected = np.isfinite(dist[:,2])
+    # Endpoints of a thin connected row can have only one neighbour.
+    # Preserve them when that neighbour belongs to a longer structure.
+    rows, slots = np.nonzero(np.isfinite(dist[:,:2]) & ~connected[:,None])
+    if len(rows):
+        adjacent = raised[first[neighbours[rows,slots]], :2]
+        linked = tree.query_ball_point(adjacent, .18, return_length=True) >= 3
+        connected[rows[linked]] = True
+    ids = ids[~connected]
+    taller = points[keep & (~np.isfinite(heights) | (heights > .13))]
+    if len(taller) and len(ids):
+        ids = ids[cKDTree(taller[:,:2]).query(points[ids,:2])[0] > .12]
+    if not len(ids):
+        return ids
+    ground = points[keep & (heights == 0.)]
+    columns = _first_xy_columns(ground, .06)
+    floor = ground[columns]
+    if len(floor) < 6:
+        return ids[:0]
+    dist, near = cKDTree(floor[:, :2]).query(points[ids, :2], k=6, distance_upper_bound=.22)
+    ok = np.isfinite(dist).all(axis=1)
+    ids = ids[ok]
+    if not len(ids):
+        return ids
+    patch = floor[near[ok]]
+    xy = patch[:,:,:2] - patch[:,:,:2].mean(axis=1,keepdims=True)
+    broad = np.linalg.eigvalsh(np.einsum('nki,nkj->nij', xy, xy)/6.)[:,0] >= .0008
+    floor_z = points[ids,2] - heights[ids]
+    level = np.max(np.abs(patch[:,:,2] - floor_z[:,None]), axis=1) <= .025
+    return ids[broad & level]
 
 
 class ReferenceTileCache:
@@ -136,6 +269,8 @@ class ReferenceTileCache:
         self.ground_masks = {}
         self.voxel_tiles = {}
         self.voxel_masks = {}
+        self.voxel_low_confirmed = {}
+        self.voxel_precise = {}
         self.tiles = {}
         self.last_rebuilt_tiles = 0
         self.anchored = None
@@ -215,12 +350,22 @@ class ReferenceTileCache:
                 _,selected=voxel_filter(raw,self.leaf,True,flags)
                 if confirmation:
                     origins=np.concatenate([self.raw_origin_tiles[tile][key] for key in entries])
-                    selected=confirmed_reference_selection(raw,flags,origins,selected,self.near_radius,self.view_baseline)
+                    precise = np.zeros(len(raw), dtype=bool)
+                    selected,stable=confirmed_reference_selection(raw,flags,origins,selected,
+                        self.near_radius,self.view_baseline,return_low_confirmation=True,
+                        precise=precise)
+                    self.voxel_precise[tile] = precise[selected]
+                    low_confirmed=np.zeros(len(raw),dtype=bool);low_confirmed[stable]=True
+                    self.voxel_low_confirmed[tile]=low_confirmed[selected]
+                else:
+                    self.voxel_low_confirmed[tile]=np.ones(len(selected),dtype=bool)
                 self.voxel_tiles[tile]=raw[selected]
                 self.voxel_masks[tile] = flags[selected]
             else:
                 self.voxel_tiles.pop(tile, None)
                 self.voxel_masks.pop(tile,None)
+                self.voxel_low_confirmed.pop(tile,None)
+                self.voxel_precise.pop(tile,None)
 
         # A changed seed can affect the fitted plane in a neighbouring tile.
         affected = {(x + dx, y + dy) for x, y in dirty
@@ -238,18 +383,28 @@ class ReferenceTileCache:
             flags=np.concatenate([self.voxel_masks[t] for t in ordered])
             points,selected = voxel_filter(np.concatenate([self.voxel_tiles[t] for t in ordered]),self.leaf,True,flags)
             measured_floor = flags[selected]
+            low_confirmed=np.concatenate([self.voxel_low_confirmed[t] for t in ordered])[selected]
             owned = np.floor(points[:,:2]/self.tile_size).astype(np.int64)
             points = fuse_observed_floor(points, measured_floor)
             if anchored:
-                points,heights = anchored_reference_ground(points,measured_floor,self.tolerance)
+                points,heights = anchored_reference_ground(points,measured_floor,self.tolerance,self.overlap)
             else:
                 points,heights = flatten_reference_ground(points,self.tolerance,self.overlap)
             # Preserve classification made in the original scan, before
             # historic vertical drift superimposes several floor bands.
             # The flag belongs to the selected endpoint, not a nearby object.
             heights[measured_floor] = 0.
+            # A single far view must not turn a near-body transient into a
+            # permanent low yellow trail after the dog moves away. This only
+            # gates static-reference admission; live obstacles stay immediate.
+            keep=~(np.isfinite(heights)&(heights>=.06-1.e-6)&(heights<=.50)&~low_confirmed)
+            if confirmation:
+                isolated = isolated_floor_returns(points, heights, keep)
+                if len(isolated):
+                    precise = np.concatenate([self.voxel_precise[t] for t in ordered])[selected]
+                    keep[isolated] &= precise[isolated]
             for tile in sorted(active):
-                selected = (owned[:,0]==tile[0]) & (owned[:,1]==tile[1])
+                selected = (owned[:,0]==tile[0]) & (owned[:,1]==tile[1]) & keep
                 self.tiles[tile] = (points[selected],heights[selected])
                 self.last_rebuilt_tiles += 1
 
@@ -309,7 +464,7 @@ def fuse_observed_floor(points, measured_floor, max_offset=.16):
     return result
 
 
-def anchored_reference_ground(points, measured_floor, tolerance=.05):
+def anchored_reference_ground(points, measured_floor, tolerance=.05, low_band=0.):
     """Measure reference heights against acquisition-confirmed ground only.
 
     An occluded floor must not make a tabletop or the lowest visible box into
@@ -353,6 +508,9 @@ def anchored_reference_ground(points, measured_floor, tolerance=.05):
     known=supported[groups]&np.isfinite(residual)&(residual>=-tolerance)
     heights[known]=residual[known]
     flat=known&(np.abs(residual)<tolerance-1.e-6)
+    # Only acquisition-confirmed, spatially supported floor establishes this
+    # band. It must never promote an unseen surface into a new ground plane.
+    flat |= known & (residual >= 0.) & (residual < low_band-1.e-6)
     result=points.copy();result[flat,2]=floor[flat];heights[flat]=0.
     heights[measured_floor]=0.
     return result,heights

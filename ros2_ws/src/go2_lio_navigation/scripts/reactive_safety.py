@@ -1,10 +1,28 @@
 """Immediate scan braking and bounded recovery after a safety intervention."""
 
 import math
-
 import numpy as np
 
-from turn_clearance import arc_collision_time, braking_horizon, turn_is_clear
+from turn_clearance import arc_collision_time, braking_horizon, braking_ratios, turn_is_clear
+
+
+def measured_floor_rays(scan):
+    """Internal scan: +inf range with negative intensity is measured floor range.
+
+    Finite obstacle bins retain height metadata. Only actual floor endpoints
+    from this same scan supply distance; absent metadata/infinity is unknown.
+    """
+    if (scan.header.frame_id!='base_link' or len(scan.intensities)!=len(scan.ranges) or
+            not math.isfinite(scan.angle_min) or not math.isfinite(scan.angle_increment) or
+            scan.angle_increment<=0. or not 0.<scan.range_min<scan.range_max):
+        return []
+    result=[]
+    for i,(r,h) in enumerate(zip(scan.ranges,scan.intensities)):
+        d=-h
+        if math.isinf(r) and r>0. and math.isfinite(d) and scan.range_min<=d<=scan.range_max:
+            a=scan.angle_min+i*scan.angle_increment
+            result.append((d*math.cos(a),d*math.sin(a)))
+    return result
 
 
 class ObstacleGeometryCache:
@@ -257,7 +275,7 @@ class ClosingApproach:
         available_time = contact-age-.20
         return max(0., min(1., available_time/self.horizon))
 
-    def braking_scale(self, vx, vy, wz, now, front, half_width):
+    def braking_scale(self, vx, vy, wz, now, front, half_width, minimum_translation=.22):
         """Hard recheck after recovery; do not compound the soft TTC fraction.
 
         Static returns use the existing decelerating swept arc. Moving returns
@@ -268,10 +286,8 @@ class ClosingApproach:
         """
         age = max(0., now-self.stamp)
         moving = [(p, rate) for p, rate in zip(self.points,self.rates) if rate > 0.]
-        for ratio in (1., .85, .70, .55, .40, .25):
+        for ratio in braking_ratios(vx, vy, wz, minimum_translation):
             x,y,w = ratio*vx,ratio*vy,ratio*wz
-            if ratio < 1. and math.hypot(vx,vy)<.01 and abs(w)<.50:
-                break
             if not turn_is_clear(self.points,x,y,w,front,half_width,
                                  braking_horizon(x,y,w,age)):
                 continue
@@ -284,6 +300,35 @@ class ClosingApproach:
         return 0.
 
 
+def reverse_space_observed(points, half_length, half_width, distance=.15):
+    """Finite rear returns must cover all five sectors beyond the swept box.
+
+    NaN/unseen and infinite ranges do not establish how far the rear was
+    observed. This is visibility evidence, not a replacement collision check.
+    Keep the geometry matched to motion_geometry.hpp.
+    """
+    cloud=np.asarray(points,dtype=float).reshape(-1,2)
+    cloud=cloud[np.isfinite(cloud).all(axis=1)&(cloud[:,0]<0.)]
+    if not len(cloud):return False
+    angle=np.arctan2(cloud[:,1],-cloud[:,0]);inside=np.abs(angle)<=.75
+    cloud,angle=cloud[inside],angle[inside]
+    required=np.minimum((half_length+distance+.03)/np.cos(angle),
+                        (half_width+.03)/np.maximum(1.e-6,np.abs(np.sin(angle))))
+    bins=np.minimum(4,((angle[np.hypot(cloud[:,0],cloud[:,1])>=required]+.75)/.30).astype(int))
+    return bool(np.all(np.bincount(bins,minlength=5)>=2))
+
+
+def _clearance_speed_limits(gap, pure_turn):
+    """Match motion_geometry.hpp, retaining the existing near-obstacle curve."""
+    start, end = (.06, .20) if pure_turn else (.10, .35)
+    blend = max(0., min(1., (gap - start) / (end - start)))
+    extra = max(0., min(1., (gap - end) / .20))
+    return .40 * (1. + blend) + .10 * extra, .70 * (1. + blend) + .15 * extra
+
+
+OPEN_SPEED_LIMITS = _clearance_speed_limits(math.inf, False)
+
+
 def close_clearance_scale(points, vx, vy, wz, half_length=.51, half_width=.33):
     """Keep passing a nearby obstacle slow, without declaring its side unsafe."""
     cloud = np.asarray(points, dtype=float).reshape(-1, 2)
@@ -293,8 +338,7 @@ def close_clearance_scale(points, vx, vy, wz, half_length=.51, half_width=.33):
         # an object is near the front rectangle but outside the whole sweep.
         radius=math.hypot(half_length,half_width)
         clearance=float(np.min(np.hypot(cloud[:, 0],cloud[:, 1])-radius,initial=np.inf))
-        blend=max(0.,min(1.,(clearance-.06)/.14))
-        limit=.65+.75*blend
+        _, limit = _clearance_speed_limits(clearance, True)
         return min(1.,limit/abs(wz))
     # Forward passing caution concerns the approaching half of the body.
     # Returns already behind the centre must not hold an otherwise clear
@@ -303,17 +347,134 @@ def close_clearance_scale(points, vx, vy, wz, half_length=.51, half_width=.33):
     clearance = float(np.min(np.hypot(np.maximum(np.abs(cloud[:, 0])-half_length, 0.),
                                     np.maximum(np.abs(cloud[:, 1])-half_width, 0.)),
                              initial=np.inf))
-    if clearance >= .35:
-        return 1.
-    # Keep the narrowest passes slow and release speed continuously as the
-    # measured gap grows. The independent braking arc still checks each command.
-    blend = max(0., min(1., (clearance-.10)/.25))
-    # Soft passing caution must stay above the Go2's stable 0.22 m/s gait
-    # threshold. The subsequent full-footprint braking check can still stop.
-    linear_limit, angular_limit = .26+.54*blend, .65+.75*blend
+    # Preserve curvature and never amplify a slower input.
+    linear_limit, angular_limit = _clearance_speed_limits(clearance, False)
     speed = math.hypot(vx, vy)
     return min(1., linear_limit/speed if speed > linear_limit else 1.,
                angular_limit/abs(wz) if abs(wz) > angular_limit else 1.)
+
+
+def anticipated_clearance_limits(points, half_length, half_width, vx, vy, wz, pure_turn=False):
+    """Soft envelope at current pose and 0.2/0.4/0.6 s along measured motion.
+
+    Match motion_geometry.hpp. Preview changes preference only; it does not
+    replace freshness, observed-space, braking or full-body collision checks.
+    """
+    cloud=np.asarray(points,dtype=float).reshape(-1,2)
+    def limits(p):
+        if pure_turn:
+            gap=float(np.min(np.hypot(p[:,0],p[:,1])-math.hypot(half_length,half_width),initial=np.inf))
+        else:
+            p=p[(p[:,0]>=0.)&(p[:,0]<=1.)]
+            gap=float(np.min(np.hypot(np.maximum(np.abs(p[:,0])-half_length,0.),
+                                     np.maximum(np.abs(p[:,1])-half_width,0.)),initial=np.inf))
+        return _clearance_speed_limits(gap, pure_turn)
+    result=limits(cloud)
+    if pure_turn or vx<.10 or not math.isfinite(vx+vy+wz):return result
+    for t in (.20,.40,.60):
+        angle=wz*t;c,s=math.cos(angle),math.sin(angle)
+        dx=vx*t if abs(wz)<1.e-6 else (vx*s-vy*(1.-c))/wz
+        dy=vy*t if abs(wz)<1.e-6 else (vx*(1.-c)+vy*s)/wz
+        x,y=cloud[:,0]-dx,cloud[:,1]-dy
+        future=np.column_stack((c*x+s*y,-s*x+c*y))
+        result=tuple(min(a,b) for a,b in zip(result,limits(future)))
+    return result
+
+
+class SmoothCautionLimits:
+    """Slew soft limits only. Emergency stop decisions bypass this state."""
+    def __init__(self):
+        self.value=OPEN_SPEED_LIMITS
+        self.target=self.value
+        self.last_time=-1.e30
+
+    def update(self,target,now,speed,yaw,ready=True):
+        dt=now-self.last_time;self.target=tuple(target)
+        if (not ready or not math.isfinite(speed+yaw+now) or
+                (abs(speed)<.10 and abs(yaw)<.20) or not 0.<dt<=.15):
+            self.value=self.target
+        else:
+            def axis(wanted,previous,measured,fall,rise):
+                if wanted<previous:
+                    return max(wanted,min(previous,max(wanted,abs(measured)))-fall*dt)
+                return min(wanted,previous+rise*dt)
+            self.value=(axis(target[0],self.value[0],speed,.60,.45),
+                        axis(target[1],self.value[1],yaw,1.20,.80))
+        self.last_time=now
+        return self.value
+
+
+class RejectedGaitEvidence:
+    """Report repeated vetoes of the same planned and smoothed body twist."""
+    def __init__(self):
+        self.stamp = None
+        self.command = None
+
+    @staticmethod
+    def matches(a, b):
+        return (math.hypot(a[0]-b[0], a[1]-b[1]) <= .035 and
+                abs(a[2]-b[2]) <= .12 and
+                (math.hypot(a[0], a[1]) < .01) == (math.hypot(b[0], b[1]) < .01))
+
+    def observe(self, stamp, planned, smoothed, *, plan_blocked=False):
+        if not all(math.isfinite(v) for v in (*planned, *smoothed)):
+            return False
+        # A blocked pure pivot on the way up to the planned yaw rate
+        # also vetoes that faster pivot. Never transfer a veto between
+        # opposite directions, a stopped smoother or a translating arc.
+        if math.hypot(*planned[:2]) < .01:
+            if (math.hypot(*smoothed[:2]) >= .01 or planned[2]*smoothed[2] <= 0.
+                    or abs(smoothed[2]) > abs(planned[2]) + .12):
+                return False
+        elif not self.matches(planned, smoothed):
+            # Smoothing can hold an older twist. Transfer its veto only
+            # after the actual planned gait independently failed the gate.
+            if (not plan_blocked or math.hypot(*smoothed[:2]) < .01 or
+                    planned[0]*smoothed[0] + planned[1]*smoothed[1] <= 0.):
+                return False
+        if self.stamp == stamp:
+            return False
+        confirmed = (self.stamp is not None and 0. < stamp-self.stamp <= .25
+                     and self.matches(planned, self.command)
+                     and (math.hypot(*planned[:2]) >= .01 or planned[2]*self.command[2] > 0.))
+        self.stamp, self.command = stamp, planned
+        return confirmed
+
+
+class GaitTransitionWindow:
+    """Permit a brief checked slowdown after established walking, never creep.
+
+    This is only a gait policy exception. The caller still enforces current
+    sensing, hard stops and the exact braking arc, without raising any speed.
+    Re-arm only after sustained full-gait output, not one oscillating sample.
+    """
+    def __init__(self, minimum=.22, duration=.12, settle=.10):
+        self.minimum,self.duration,self.settle=minimum,duration,settle
+        self.reset()
+
+    def reset(self):
+        self.above_since=self.below_since=self.last_time=None
+        self.armed=False
+
+    def eligible(self, speed, now, permitted, previous_speed):
+        if (not permitted or not math.isfinite(speed) or speed<.8*self.minimum or
+                (self.last_time is not None and (now<self.last_time or now-self.last_time>.10))):
+            self.reset()
+            return False
+        self.last_time=now
+        if speed>=self.minimum-1.e-6:
+            if previous_speed<self.minimum-1.e-6:
+                self.above_since=None
+                return False
+            if self.above_since is None:self.above_since=now
+            if now-self.above_since>=self.settle:
+                self.armed=True
+                self.below_since=None
+            return False
+        self.above_since=None
+        if not self.armed:return False
+        if self.below_since is None:self.below_since=now
+        return now-self.below_since<self.duration
 
 
 class ClearanceRecoveryHold:
@@ -364,14 +525,13 @@ class SafetyRecoveryRamp:
         self.last_time = None
         self.armed = False
 
-    def apply(self, requested, now, limited):
+    def preview(self, requested, now, limited):
         dt = 0. if self.last_time is None else max(0., min(.05, now-self.last_time))
-        self.last_time = now
-        self.armed = self.armed or limited
+        armed = self.armed or limited
         if not all(math.isfinite(x) for x in requested):
-            requested, self.armed = (0., 0., 0.), True
+            requested, armed = (0., 0., 0.), True
         bounded = list(requested)
-        if self.armed:
+        if armed:
             for i, (value, old, acceleration) in enumerate(zip(
                     requested, self.previous, self.accels)):
                 if abs(value) > 1.e-6:
@@ -379,9 +539,32 @@ class SafetyRecoveryRamp:
                     bounded[i] = math.copysign(min(abs(value), initial+acceleration*dt), value)
             if not limited and tuple(bounded) == requested and any(
                     abs(x) > 1.e-6 for x in requested):
-                self.armed = False
-        self.previous = tuple(bounded)
-        return self.previous
+                armed = False
+        return tuple(bounded), armed
+
+    @staticmethod
+    def same_arc(requested, bounded):
+        """Recover along the already selected curve within all axis limits.
+
+        Separately ramping yaw and translation can turn a curve into a
+        straighter line or a tighter pivot. Only reduce components, and
+        leave direction reversals to the ordinary checked transition.
+        """
+        if not all(math.isfinite(v) for v in (*requested,*bounded)):
+            return (0.,0.,0.)
+        scale=1.
+        for target,limit in zip(requested,bounded):
+            if abs(target)>1.e-9:
+                scale=min(scale,max(0.,limit/target))
+        return tuple(v*scale for v in requested)
+
+    def commit(self, command, now, armed):
+        self.previous, self.last_time, self.armed = command, now, armed
+
+    def apply(self, requested, now, limited):
+        command, armed = self.preview(requested, now, limited)
+        self.commit(command, now, armed)
+        return command
 
     def commit_checked(self, command):
         """Record the command actually emitted after the final arc check."""

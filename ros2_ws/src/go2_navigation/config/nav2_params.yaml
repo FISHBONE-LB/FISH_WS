@@ -376,11 +376,11 @@ global_costmap:
       robot_base_frame: base_link
       use_sim_time: false
       # Static-map localization keeps this false and automatically sizes to the
-      # saved map. go2_mapping.launch.py rewrites it to a 16 m rolling window so
+      # saved map. Online mapping uses a 10 m rolling window so
       # early online-map goals cannot fall a few cells beyond the growing map.
       rolling_window: false
-      width: 16
-      height: 16
+      width: 10
+      height: 10
       footprint: "[[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]]"
       footprint_padding: 0.0
       # Eight-centimetre global cells are sufficient for this footprint and
@@ -447,13 +447,13 @@ planner_server:
     use_sim_time: false
     planner_plugins: [GridBased]
     GridBased:
-      # LIO selects ExactGoalSmac2D: keep the original clicked endpoint.
+      # LIO replaces this legacy profile with the 4 cm SmacPlannerLattice profile.
       plugin: nav2_navfn_planner/NavfnPlanner
       # A blocked target must fail rather than succeed at a substituted point.
       tolerance: 0.0
       use_astar: true
       allow_unknown: true
-      # LIO selects ExactGoalSmac2D; legacy non-LIO launches keep NavFn.
+      # Legacy non-LIO launches keep NavFn.
       downsample_costmap: false
       downsampling_factor: 1
       max_iterations: 1000000
@@ -527,7 +527,8 @@ velocity_smoother:
     # ramps from the previously emitted command and breaks that start-up lock.
     feedback: OPEN_LOOP
     max_velocity: [0.80, 0.0, 1.4]
-    min_velocity: [0.0, 0.0, -1.4]
+    # Only the collision-checked recovery shim requests this bounded reverse gait.
+    min_velocity: [-0.24, 0.0, -1.4]
     # 四足步态需要比轮式底盘更柔和的速度斜坡；角向仍保持对称，避免
     # 原地旋转、反向修正以及到点收速时出现明显一顿。
     max_accel: [0.85, 0.0, 2.60]

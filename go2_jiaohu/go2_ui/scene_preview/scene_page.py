@@ -15,23 +15,23 @@ SCENES = {
     "campus": {
         "name": "园区巡检", "en": "CAMPUS INSPECTION", "number": "01",
         "subtitle": "多路视觉感知 · 园区安全巡查",
-        "slots": (("人脸识别", "人脸检测 / 身份比对"), ("陌生人跟踪", "目标锁定 / 轨迹追踪")),
-        "metrics": (("识别对象", "人脸识别待接入"), ("跟踪状态", "陌生人跟踪待接入")),
-        "hint": "可读取当前画面，或打开已实现的人体跟随预览。",
+        "slots": (("人脸识别", "人脸检测 / 身份比对"), ("目标跟踪", "选择目标 / 锁定跟随")),
+        "metrics": (("识别对象", "人脸识别未开启"), ("跟踪状态", "未开启")),
+        "hint": "开启跟踪后选择目标，点击锁定开始跟随；再次点击解除锁定，或关闭跟踪。",
     },
     "power": {
         "name": "电厂巡检", "en": "POWER PLANT INSPECTION", "number": "02",
-        "subtitle": "设备画面读取 · 机械臂作业协同",
-        "slots": (("设备画面信息", "读取设备与现场情况"),),
+        "subtitle": "设备检测预留 · 机械臂作业协同",
+        "slots": (("设备检测画面", "预留机械臂深度相机画面"),),
         "metrics": (("画面理解", "等待主动读取"), ("机械臂状态", "控制接口待接入")),
-        "hint": "画面读取使用现有视觉模型；仪表专用识别与机械臂控制待接入。",
+        "hint": "设备检测画面预留给机械臂深度相机；主相机画面读取沿用现有视觉模型，设备检测与机械臂控制待接入。",
     },
     "forest": {
         "name": "森林防火", "en": "FOREST FIRE MONITORING", "number": "03",
         "subtitle": "林区画面巡查 · 火情监测预留",
-        "slots": (("着火点检测", "火点定位 / 烟火检测"), ("火源报警", "报警事件 / 处置反馈")),
-        "metrics": (("火点检测", "检测接口待接入"), ("报警状态", "火源报警待接入")),
-        "hint": "当前支持通用画面读取；自动火点检测、定位和火源报警待接入。",
+        "slots": (("着火点检测", "火点定位 / 烟火检测"),),
+        "metrics": (("火点检测", "检测接口待接入"), ("机械臂状态", "控制接口待接入")),
+        "hint": "当前支持通用画面读取；着火点检测、定位和机械臂控制待接入。",
     },
 }
 
@@ -103,6 +103,8 @@ class Card(QFrame):
 
 class ImageView(QWidget):
     """Paint aspect-preserving frames; clear immediately when data expires."""
+    image_clicked = pyqtSignal(float, float)
+
     def __init__(self, title="等待相机画面", subtitle="连接后显示实时画面", parent=None):
         super().__init__(parent)
         self.image = None
@@ -116,6 +118,16 @@ class ImageView(QWidget):
     def set_frame(self, image):
         self.image = image if image is not None and not image.isNull() else None
         self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.image is not None:
+            scale = min(self.width()/self.image.width(), self.height()/self.image.height())
+            width, height = self.image.width()*scale, self.image.height()*scale
+            x, y = (self.width()-width)/2, (self.height()-height)/2
+            u, v = (event.x()-x)/width, (event.y()-y)/height
+            if 0 <= u <= 1 and 0 <= v <= 1:
+                self.image_clicked.emit(u, v)
+        super().mousePressEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -202,6 +214,9 @@ class ScenePage(QWidget):
         self.snapshot = snapshot or (lambda: {})
         self.preview = preview
         self.scene = "campus"
+        self._face_control = False
+        self._tracking_control = False
+        self._balanced_layout = None
         self._last_snapshot = {}
         self._compact = None
         self._build()
@@ -210,6 +225,143 @@ class ScenePage(QWidget):
         self.timer.setInterval(100)
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
+
+    def enable_balanced_layout(self):
+        if self._balanced_layout is None:
+            from .balanced_layout import BalancedInspectionLayout
+            self._balanced_layout = BalancedInspectionLayout(self)
+            self.feature_views[0].title = self.feature_views[0].title.replace("下方", "左侧")
+            self.feature_views[1].title = self.feature_views[1].title.replace("下方", "右侧")
+
+    def enable_tracking_control(self):
+        """The formal inspection page owns these controls; guide stays intact."""
+        if self._tracking_control:
+            return
+        self._tracking_control = True
+        for widget in (self.follow_button, self.follow_start, self.follow_stop, self.exit_button):
+            widget.hide()
+        self.left_column.removeItem(self.legacy_actions)
+        # Removing the old action row makes the video area taller; give the
+        # native 4:3 main view a little more width to retain its useful area.
+        self.camera_deck.setStretch(0, 11)
+        self.camera_deck.setStretch(1, 8)
+        self.streams.setRowStretch(0, 5)
+        self.streams.setRowStretch(1, 9)
+        self.tracking_status = label("未开启", "muted")
+        self.tracking_status.setMinimumWidth(0)
+        self.tracking_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.feature_cards[1].box.addWidget(self.tracking_status)
+        controls = QHBoxLayout()
+        controls.setSpacing(5)
+        self.tracking_button = button("开启跟踪", lambda: self.action_requested.emit("tracking_toggle"))
+        self.tracking_button.setCheckable(True)
+        self.lock_button = button("锁定", lambda: self.action_requested.emit("tracking_lock"))
+        self.lock_button.setCheckable(True)
+        self.tracking_button.setEnabled(not self.preview)
+        self.lock_button.setEnabled(False)
+        for widget in (self.tracking_button, self.lock_button):
+            controls.addWidget(widget)
+        self.feature_cards[1].box.addLayout(controls)
+        self.tracking_button.setToolTip("打开彩色人物检测预览；再次点击停车并关闭跟踪")
+        self.lock_button.setToolTip("锁定候选人物后才开始跟随；再次点击解除锁定并停车")
+        self._refresh_tracking({})
+        self._sync_card_minima()
+        QTimer.singleShot(0, self._sync_card_minima)
+
+    def _refresh_tracking(self, data):
+        if not self._tracking_control or self.scene != "campus":
+            return
+        target = data.get("tracking", {})
+        enabled, locked = target.get("enabled", False), target.get("locked", False)
+        closing, stopping = target.get("closing", False), target.get("stopping", False)
+        self.tracking_button.setChecked(enabled)
+        self.tracking_button.setText("关闭跟踪" if enabled else "开启跟踪")
+        self.tracking_button.setEnabled(not self.preview and not closing)
+        self.lock_button.setChecked(locked)
+        self.lock_button.setText("停止中" if stopping else ("解除锁定" if locked else "锁定"))
+        self.lock_button.setEnabled(not self.preview and enabled and not closing and not stopping
+                                    and (locked or target.get("ready", False)))
+        text = "关闭中" if closing else ("停止中" if stopping else ("已锁定" if locked else
+               ("待锁定" if target.get("ready") else ("检测中" if enabled else "未开启"))))
+        self.feature_cards[1].badge.setText(text)
+        self.tracking_status.setText(text)
+        self.tracking_status.setToolTip(target.get("status", "点击开启跟踪，再锁定目标；陌生人和熟人均可跟随"))
+        self.metric_values[2].setText(text)
+        crop = target.get("crop")
+        image = None
+        if crop is not None:
+            height, width = crop.shape[:2]
+            image = QImage(crop.data, width, height, crop.strides[0], QImage.Format_BGR888).copy()
+        self.feature_views[1].set_frame(image)
+        self.feature_views[1].title = ("等待目标重新确认" if locked else
+                                       ("等待人物检测" if enabled else
+                                        ("点击右侧开启跟踪" if self._balanced_layout else "点击下方开启跟踪")))
+        self.feature_views[1].subtitle = "多人时点击主画面选人，再点击锁定"
+
+    def enable_face_control(self):
+        """Only the formal inspection page opts in; the guide stays unchanged."""
+        if self._face_control:
+            return
+        self._face_control = True
+        self.face_result = label("未开启", "muted")
+        self.face_result.setMinimumWidth(0)
+        self.face_result.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.feature_cards[0].box.addWidget(self.face_result)
+        self.face_button = button("开启人脸识别", lambda: self.action_requested.emit("face_toggle"))
+        self.face_button.setCheckable(True)
+        self.face_button.setEnabled(not self.preview)
+        self.face_button.setToolTip("再次点击关闭，恢复原始彩色画面" if not self.preview else "布局预览不启动人脸模型")
+        self.feature_cards[0].box.addWidget(self.face_button)
+        self.face_button.setVisible(self.scene == "campus")
+        self.face_result.setVisible(self.scene == "campus")
+        if self.scene == "campus":
+            self.set_face_state("off", "人脸识别未开启")
+        self._sync_card_minima()
+        QTimer.singleShot(0, self._sync_card_minima)
+
+    def set_face_state(self, state, message):
+        if not self._face_control or self.scene != "campus":
+            return
+        active = state in ("loading", "running")
+        self.face_button.setChecked(active)
+        self.face_button.setText("关闭人脸识别" if active else "开启人脸识别")
+        self.feature_cards[0].badge.setText({"off": "未开启", "loading": "加载中",
+                                             "running": "识别中", "error": "识别异常"}.get(state, "未开启"))
+        self.feature_cards[0].setToolTip(message)
+        self.feature_views[0].set_frame(None)
+        self.feature_views[0].title = {"off": "点击左侧开启识别" if self._balanced_layout else "点击下方开启识别", "loading": "正在加载人脸识别…",
+                                      "running": "等待检测到人脸", "error": "人脸识别未启动"}.get(state, "等待人脸画面")
+        self.feature_views[0].subtitle = "本地人脸库比对 / 陌生人截图"
+        self.face_result.setText({"off": "未开启", "loading": "正在加载…", "running": "等待人脸",
+                                  "error": "启动失败，查看反馈"}.get(state, "等待人脸"))
+        self.face_result.setToolTip(message)
+        self.metric_values[1].setText(self.face_result.text())
+
+    def _refresh_face(self, data, color):
+        if not self._face_control or self.scene != "campus":
+            return color
+        face = data.get("face", {})
+        active = face.get("enabled", False)
+        display = face.get("display") if active and color is not None and not data.get("follow") else None
+        if display is not None:
+            self.feature_views[0].set_frame(display.photo)
+            self.feature_cards[0].badge.setText(display.badge)
+            self.face_result.setText(self.face_result.fontMetrics().elidedText(
+                display.label, Qt.ElideRight, max(60, self.face_result.width())))
+            self.face_result.setToolTip(display.summary)
+            self.metric_values[1].setText(self.metric_values[1].fontMetrics().elidedText(
+                display.summary, Qt.ElideRight, max(60, self.metric_values[1].width())))
+            self.metric_values[1].setToolTip(display.summary)
+            self.feature_views[0].title = display.label
+            return display.frame
+        self.feature_views[0].set_frame(None)
+        if active and face.get("state") == "running":
+            text = "等待检测到人脸" if color is not None else "等待彩色画面"
+            self.feature_cards[0].badge.setText("识别中")
+            self.feature_views[0].title = text
+            self.face_result.setText(text)
+            self.metric_values[1].setText(text)
+        return color
 
     def _build(self):
         root = self.root_layout = QVBoxLayout(self)
@@ -323,7 +475,7 @@ class ScenePage(QWidget):
         self.camera_deck.addLayout(streams, 4)
         left.addLayout(self.camera_deck, 1)
 
-        actions = QHBoxLayout()
+        actions = self.legacy_actions = QHBoxLayout()
         self.follow_button = button("人体跟随预览", lambda: self.action_requested.emit("follow_preview"))
         self.follow_start = button("开始跟随", lambda: self.action_requested.emit("follow_start"))
         self.follow_stop = button("停止跟随", lambda: self.action_requested.emit("follow_stop"))
@@ -402,6 +554,8 @@ class ScenePage(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._apply_density()
+        if self._balanced_layout is not None:
+            self._balanced_layout.update_geometry()
 
     def _apply_density(self):
         # Use the space remaining after the dashboard title/bottom bars, rather
@@ -460,29 +614,49 @@ class ScenePage(QWidget):
                 continue
             title, hint = config["slots"][index]
             card.title.setText(title)
-            card.badge.setText("已接入" if scene == "power" and card == self.feature_cards[0] else "待接入")
-            view.title = "点击「读取当前画面」" if scene == "power" and card == self.feature_cards[0] else "功能待接入"
+            card.badge.setText("待接入")
+            view.title = "等待机械臂深度相机画面" if scene == "power" else "功能待接入"
             view.subtitle = hint
             view.update()
-        # The common arm occupies the spare bottom-row cell in the power scene.
+        # A single feature leaves the entire bottom row for the common arm.
+        full_arm_row = len(config["slots"]) == 1
         self.streams.removeWidget(self.arm_card)
-        self.streams.addWidget(self.arm_card, 1, 0 if scene == "power" else 1,
-                               1, 2 if scene == "power" else 1)
+        self.streams.addWidget(self.arm_card, 1, 0 if full_arm_row else 1,
+                               1, 2 if full_arm_row else 1)
         for index, (key, value) in enumerate(config["metrics"], 1):
             self.metric_keys[index].setText(key)
             self.metric_values[index].setText(value)
         for btn in (self.follow_button, self.follow_start, self.follow_stop):
-            btn.setVisible(scene == "campus")
+            btn.setVisible(scene == "campus" and not self._tracking_control)
+        if self._tracking_control:
+            self._refresh_tracking({})
+        if self._face_control:
+            self.face_button.setVisible(scene == "campus")
+            self.face_result.setVisible(scene == "campus")
+            self.feature_views[0].set_frame(None)
+            if scene == "campus":
+                self.set_face_state("off", "人脸识别未开启")
         self.analysis.setPlainText("等待读取当前画面。" if not self.preview else "预览模式：暂无设备数据，画面与检测结果均未模拟。")
         self.add_event(f'已切换到{config["name"]}。')
+        if self._balanced_layout is not None:
+            self._balanced_layout.update_scene()
         self._sync_card_minima()
         QTimer.singleShot(0, self._sync_card_minima)
 
     def show_navigation(self, visible):
         self.navigation_button.setChecked(visible)
-        self.navigation_button.setText("收起建图与导航  ↙" if visible else "建图与导航  ↗")
         self.workspace.setCurrentIndex(1 if visible else 0)
-        self.footer.setText("完整导航面板 · 收起后导航任务继续运行 · 急停始终可用" if visible
+        if self._balanced_layout is not None:
+            self._balanced_layout.navigation_changed(visible)
+            self.page_title.setText("自主导航" if visible else "场景巡检工作台")
+            config = SCENES[self.scene]
+            self.subtitle.setText("AUTONOMOUS NAVIGATION   /   实时建图" if visible
+                                  else config["en"] + "   /   " + config["subtitle"])
+            nav_hint = "自主导航 · 收起后导航任务继续运行 · 急停始终可用"
+        else:
+            self.navigation_button.setText("收起建图与导航  ↙" if visible else "建图与导航  ↗")
+            nav_hint = "完整导航面板 · 收起后导航任务继续运行 · 急停始终可用"
+        self.footer.setText(nav_hint if visible
                             else "RGB-D 视觉接入  /  卫星地图与场景算法按需扩展")
 
     def add_event(self, text):
@@ -499,15 +673,18 @@ class ScenePage(QWidget):
         data = self.snapshot()
         self._last_snapshot = data
         follow = data.get("follow", False)
-        self.color_card.title.setText("人体跟随 · 广角红外画面" if follow else "深度相机 · 彩色画面")
+        follow_color = data.get("tracking", {}).get("color_view", False)
+        self.color_card.title.setText("目标跟踪 · 彩色画面" if follow and follow_color else
+                                     ("人体跟随 · 广角红外画面" if follow else "深度相机 · 彩色画面"))
         color, depth = data.get("color"), data.get("depth")
+        color = self._refresh_face(data, color)
         self.color_view.set_frame(color)
         self.depth_view.set_frame(depth)
         self.depth_card.badge.setText(data.get("depth_quality") or "RGB-D")
         self.depth_card.setToolTip(data.get("depth_detail", "暗色区域无有效测距；蓝近红远。"))
         self.color_card.badge.setText("实时画面" if color is not None else "等待设备")
         if color is not None:
-            self.color_info.setText(f'{"D435i IR" if follow else "D435i RGB"}  /  {color.width()} × {color.height()}')
+            self.color_info.setText(f'{"D435i IR" if follow and not follow_color else "D435i RGB"}  /  {color.width()} × {color.height()}')
         else:
             self.color_info.setText("D435i  /  暂无实时画面")
         self.metric_values[0].setText(data.get("status", "布局预览 · 未连接设备" if self.preview else "待机"))
@@ -521,3 +698,4 @@ class ScenePage(QWidget):
             self.metric_values[2].setText(SCENES["campus"]["metrics"][1][1])
         if self.scene == "power":
             self.metric_values[1].setText("正在读取画面…" if data.get("busy") else "按需读取 · 通用视觉模型")
+        self._refresh_tracking(data)

@@ -155,6 +155,13 @@ def test_empty_zero_and_invalid_returns_do_not_prove_clear():
         assert g.reason(20.42) == 'unitree_blind'
 
 
+def test_only_rotating_housing_returns_cannot_prove_sensor_visibility():
+    g=ready()
+    raw=np.tile([.02,0.,.04],(100,1))
+    g.observe_raw(raw,np.arange(100,dtype=np.uint64),1793000000.+.42,20.42)
+    assert g.reason(20.42)=='unitree_blind'
+
+
 def test_floor_and_narrow_corridor_walls_outside_stop_band():
     g = ready()
     raw, body, keys = cloud()

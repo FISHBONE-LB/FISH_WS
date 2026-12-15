@@ -5,27 +5,31 @@ environment_mapper:
     # Persistent reference mapping is independent of the 8 Hz live Nav2 layer.
     # Rebuild corrected geometry only when keyframes or graph poses change.
     # Check for changed keyframes every 250 ms; unchanged tiles stay cached.
+    # Completed reference/display jobs are harvested every 50 ms independently;
+    # this completion poll does not rebuild the map or raise sensor frequency.
     # Live terrain/obstacles are independent of this reference publication.
     update_rate: 4.0
     # Walls/furniture are a reference view, not the immediate obstacle sensor.
     # Avoid sorting and serializing the full historical cloud every terrain tick.
     cloud_publish_rate: 2.0
+    # Confirmed history remains visible in blind sectors at every distance.
     resolution: 0.10
     keyframe_voxel_size: 0.05
     # Refresh the active graph anchor from a bounded scan window even at rest.
     # This replaces observations without creating stationary graph vertices.
     keyframe_refresh_period: 0.5
     keyframe_refresh_window: 0.60
-    # Near-body structure needs a translated view of the same world voxel
-    # before entering the static reference. Ground and distant observations
-    # remain immediate; live perception and safety memory are independent.
+    # Near-body structure needs translated corroboration. Known 6–50 cm
+    # structure at any range additionally needs three physically separated
+    # body viewpoints before entering static history. Ground and taller far
+    # structure remain immediate; live perception is independent.
     reference_structure_confirmation: true
     reference_near_radius: 1.0
     reference_view_baseline: 0.20
     # Merge small height differences into a measured local floor plane (metres).
     flat_ground_tolerance: 0.05
     # Merge a second low historical band only over a measured floor patch.
-    overlapping_floor_tolerance: 0.08
+    overlapping_floor_tolerance: 0.10
     # Reference integration radius only; localization and 5 m safety sensing stay intact.
     mapping_range: 6.0
     min_sensor_height: -1.40

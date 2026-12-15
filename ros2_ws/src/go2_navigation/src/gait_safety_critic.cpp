@@ -47,7 +47,7 @@ public:
   void reset() override {}
 
   bool prepare(
-    const geometry_msgs::msg::Pose2D & pose, const nav_2d_msgs::msg::Twist2D &,
+    const geometry_msgs::msg::Pose2D & pose, const nav_2d_msgs::msg::Twist2D & velocity,
     const geometry_msgs::msg::Pose2D & goal, const nav_2d_msgs::msg::Path2D &) override
   {
     const double now = clock_->now().seconds();
@@ -71,8 +71,12 @@ public:
       local_obstacles(*costmap_ros_->getCostmap(), pose.x, pose.y,
       pose.theta, costmap_ros_->getLayeredCostmap()->isTrackingUnknown());
     const auto & points = execution_.enabled ? execution_.points : costmap_points;
-    limits_ = clearance_limits(points, footprint.first, footprint.second);
-    turn_limits_ = clearance_limits(points, footprint.first, footprint.second, true);
+    const double measured_speed=std::hypot(velocity.x,velocity.y);
+    limits_=walking_caution_.update(anticipated_clearance_limits(
+      points,footprint.first,footprint.second,velocity.x,velocity.y,velocity.theta),
+      now,measured_speed,velocity.theta,!execution_.enabled || execution_.ready);
+    turn_limits_=turn_caution_.update(clearance_limits(points,footprint.first,footprint.second,true),
+      now,measured_speed,velocity.theta,!execution_.enabled || execution_.ready);
     // Every accepted sample is bounded by these speed limits. Cull points
     // outside the longest possible contact horizon once for all the samples.
     execution_.discard_points_outside_command_horizon(
@@ -145,6 +149,7 @@ public:
 
 private:
   MotionLimits limits_, turn_limits_;
+  SmoothCautionLimits walking_caution_,turn_caution_;
   double preferred_cruise_{.65}, cruise_weight_{2.0};
   bool cruise_active_{false};
   std::unique_ptr<ExecutionSafety> execution_safety_;

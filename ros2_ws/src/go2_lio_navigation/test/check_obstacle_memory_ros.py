@@ -24,7 +24,7 @@ from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import PointCloud2,LaserScan
 from std_msgs.msg import Bool,String
 from geometry_msgs.msg import Twist
-from nav2_msgs.srv import ClearEntireCostmap
+from nav2_msgs.srv import ClearEntireCostmap, ManageLifecycleNodes
 from std_srvs.srv import Trigger
 from ament_index_python.packages import get_package_prefix
 
@@ -315,7 +315,8 @@ def main():
         assert f.box_cost()==100
         print('PASS a seen box behind the robot survives fresh front-only scans and overwritten free terrain',flush=True)
         start(['ros2','launch','go2_navigation','go2_nav2.launch.py',
-               'mapping_mode:=true','lio_mode:=true','log_level:=error'])
+               'mapping_mode:=true','lio_mode:=true','log_level:=error',
+               'use_composition:='+('false' if '--standalone' in sys.argv else 'true')])
         target=f.goal_pose();target.pose.position.x=target.pose.position.y=0.
         target.header.frame_id='odom_lio';target.header.stamp=rclpy.time.Time().to_msg()
         route=f.plan(target)
@@ -407,8 +408,19 @@ def main():
                         f.motion_diagnostic.get('memory_valid') is False)
         print('PASS loss of the memory process closes the final motion gate with raw scans still fresh',flush=True)
     finally:
-        f.destroy_node()
-        if rclpy.ok():rclpy.shutdown()
+        # Retain the fixture's TF/scan executor until Nav2 has deactivated
+        # and cleaned up its components. Destroying it first races SIGINT
+        # against active component teardown in the composed container.
+        shutdown_error=None
+        manager=f.create_client(ManageLifecycleNodes,'/lifecycle_manager_navigation/manage_nodes')
+        if manager.wait_for_service(timeout_sec=.5):
+            future=manager.call_async(ManageLifecycleNodes.Request(
+                command=ManageLifecycleNodes.Request.SHUTDOWN))
+            try:
+                f.until(future.done,timeout=8.)
+                if not future.result().success:shutdown_error='Nav2 rejected lifecycle shutdown'
+            except Exception as exc:shutdown_error=str(exc)
+        f.destroy_client(manager)
         for p in reversed(children):
             if p.poll() is None:p.send_signal(signal.SIGINT)
         for p in children:
@@ -416,6 +428,9 @@ def main():
             except subprocess.TimeoutExpired:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=3)
             try:os.killpg(p.pid,signal.SIGKILL)
             except ProcessLookupError:pass
+        f.destroy_node()
+        if rclpy.ok():rclpy.shutdown()
+        if shutdown_error:raise RuntimeError(shutdown_error)
 
 
 if __name__ == '__main__':main()

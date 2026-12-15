@@ -5,12 +5,96 @@ import sys
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from obstacle_memory_model import (ObstacleMemory,RayEvidence,navigation_grid,clearing_delta,
+from obstacle_memory_model import (ObstacleMemory,RayEvidence,MovingRayEvidence,navigation_grid,clearing_delta,
                                    reference_clear_volumes)
 import numpy as np
 
 
 class ObstacleMemoryTests(unittest.TestCase):
+    def test_native_confirmation_follows_world_coordinates_through_occlusion(self):
+        memory=ObstacleMemory()
+        def observe(points,t,x=0.):
+            return memory.mark_xyz(points,(x,0.,math.pi),t,confirm_new=True)
+        point=[.62,.01,.17]
+        observe([point]*10,1.)
+        self.assertFalse(observe([point],1.))
+        self.assertFalse(memory.cells)
+        observe([[.62,.01,.6]],1.1)
+        self.assertFalse(memory.cells)
+        observe([point],1.5)
+        self.assertFalse(memory.cells)
+        observe([point],1.58,.2)
+        observe([],2.5,1.6)
+        self.assertEqual(len(memory.cells),1)
+        observe([point],3.,1.6)
+        self.assertEqual(next(iter(memory.cells.values()))[2],3.)
+        for i in range(10):
+            observe([[2.+.08*i,.2,.1]],4.+.07*i)
+        self.assertEqual(len(memory.cells),1)
+        self.assertLessEqual(len(memory.pending_hits),5)
+
+    def test_moving_ray_never_clears_along_fictitious_end_of_scan_origin(self):
+        # The actual horizontal beam at y=.10 misses the old cell at y=.025.
+        # Collapsing its origin to (0,0) would falsely cross that cell.
+        end=np.array([[2.,.10,.20]])
+        false=RayEvidence(end,[0.,0.,.20])
+        self.assertTrue(false.classify_many([[.5,.025]],[.15],[.25])[0][0])
+        actual=MovingRayEvidence(end,[[0.,.10,.20]])
+        self.assertFalse(actual.classify_many([[.5,.025]],[.15],[.25])[0][0])
+        self.assertTrue(actual.classify_many([[.5,.10]],[.15],[.25])[0][0])
+
+    def test_moving_rays_keep_current_support_occlusion_and_height_veto(self):
+        targets=[[.5,0.]];lo=[.15];hi=[.25]
+        for endpoint in ([.5,0.,.20],[.3,0.,.20]):
+            rays=MovingRayEvidence([[2.,0.,.20],endpoint],[[0.,0.,.20]]*2)
+            self.assertFalse(rays.classify_many(targets,lo,hi)[0][0])
+        rays=MovingRayEvidence([[2.,0.,.35]],[[0.,0.,.35]])
+        self.assertFalse(rays.classify_many(targets,lo,hi)[0][0])
+        with self.assertRaises(ValueError):
+            MovingRayEvidence([[2.,0.,.2]],[[math.nan,0.,.2]])
+
+    def test_moving_ray_duplicate_directions_are_not_three_crossings(self):
+        rays=MovingRayEvidence([[2.,0.,.20]]*3,[[0.,0.,.20]]*3)
+        self.assertFalse(rays.classify_many([[.5,0.]],[.15],[.25],minimum_crossings=3)[0][0])
+        rays=MovingRayEvidence([[2.,y,.20] for y in (-.03,0.,.03)],[[0.,0.,.20]]*3)
+        self.assertTrue(rays.classify_many([[.5,0.]],[.15],[.25],minimum_crossings=3)[0][0])
+
+    def test_moving_origin_clearing_requires_repeated_real_evidence(self):
+        geometry=np.array([[.45,0.,10.,math.nan,0.,.15,.25]])
+        primary=RayEvidence([], [0.,0.,.2])
+        for stamp in (10.1,10.2,10.31):
+            near=MovingRayEvidence([[2.,0.,.20]],[[.01*(stamp-10.),0.,.20]])
+            changed,state,remove=clearing_delta(geometry,primary,(0.,0.,0.),stamp,stamp-.1,
+                                              near_fast=True,near_rays=near)
+            self.assertEqual(bool(remove[0]),stamp==10.31)
+            geometry[changed,3:5]=state
+
+    def test_stationary_segment_evidence_matches_existing_ray_rules(self):
+        rng=np.random.default_rng(20261210)
+        points=rng.uniform([-.8,-1.,-.3],[2.,1.,.5],(500,3))
+        origins=np.tile([.15,0.,.3],(len(points),1))
+        xy=rng.uniform([-.4,-.5],[1.2,.5],(100,2))
+        low=np.full(len(xy),-.1);high=np.full(len(xy),.25)
+        old=RayEvidence(points,origins[0],minimum_horizontal_range=.01)
+        new=MovingRayEvidence(points,origins)
+        for plane in (None,[0.,0.,1.,.3]):
+            for crossings in (1,3):
+                a=old.classify_many(xy,low,high,plane,crossings)
+                b=new.classify_many(xy,low,high,plane,crossings)
+                np.testing.assert_array_equal(a,b)
+
+    def test_moving_segment_angular_index_matches_exhaustive_segments(self):
+        rng=np.random.default_rng(63)
+        origins=rng.uniform([-.08,-.06,.15],[.08,.06,.25],(700,3))
+        points=origins+rng.uniform([-2.,-2.,-.4],[2.,2.,.4],(700,3))
+        xy=np.vstack((rng.uniform(-1.,1.,(160,2)),[[0.,0.],[-.05,0.]]))
+        lo=np.full(len(xy),-.1);hi=np.full(len(xy),.3)
+        indexed=MovingRayEvidence(points,origins)
+        exhaustive=MovingRayEvidence(points,origins);exhaustive.search_width=1.e6
+        for crossings in (1,3):
+            np.testing.assert_array_equal(indexed.classify_many(xy,lo,hi,minimum_crossings=crossings),
+                exhaustive.classify_many(xy,lo,hi,minimum_crossings=crossings))
+
     def test_near_sensor_returns_can_support_obstacle_history(self):
         # A real return 6 cm ahead of HAP must not disappear behind the old
         # 25 cm ray-evidence cutoff; the sensor origin itself is not a return.
@@ -360,6 +444,16 @@ class ObstacleMemoryTests(unittest.TestCase):
     def test_ground_correction_keeps_ten_cm_leg_even_in_visible_column(self):
         m=self.floor_correction([1.,0.,.10],[[1.,0.,.10],[3.,0.,0.]])
         self.assertIn((1.,0.),m.points())
+
+    def test_low_memory_needs_local_floor_and_multiple_frames_not_age(self):
+        floor=np.array([[x,y,0.] for x in np.arange(.5,1.51,.04)
+                        for y in np.arange(-.5,.51,.04)])
+        self.assertEqual(self.floor_correction([1.,0.,.07],floor).points(),[])
+        self.assertTrue(self.floor_correction([1.,0.,.07],floor,steps=7).points())
+        # The entire padded height volume must be below 10 cm.
+        self.assertTrue(self.floor_correction([1.,0.,.10],np.vstack((floor,[[1.,0.,.10]]))).points())
+        self.assertTrue(self.floor_correction([1.,0.,.07],floor+[3.,0.,0.]).points())
+        self.assertTrue(self.floor_correction([1.,0.,.07],np.vstack((floor,[[1.,0.,.07]]))).points())
 
     def test_ground_correction_cannot_expire_blind_or_occluded_floor_cells(self):
         for rays in ([],[[3.,1.,0.]],[[.5,0.,.1],[3.,0.,0.]]):

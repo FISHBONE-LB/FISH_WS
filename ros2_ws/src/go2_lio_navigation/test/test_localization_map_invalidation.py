@@ -52,9 +52,12 @@ def test_fault_with_valid_flag_also_withdraws_old_map():
 
 
 def test_localization_loss_publishes_immediately():
-    node = SimpleNamespace(localized=True, publish_maps=Mock())
+    memory = SimpleNamespace(pending_hits={(1,2): (1., .15, .30)}, cells={(3,4): ('keep',)})
+    node = SimpleNamespace(localized=True, publish_maps=Mock(), memory=memory)
     RememberedObstacles.on_localization_valid(node, Bool(data=False))
     assert node.localized is False
+    assert memory.pending_hits == {}
+    assert memory.cells == {(3,4): ('keep',)}
     node.publish_maps.assert_called_once_with(force=True)
 
 
