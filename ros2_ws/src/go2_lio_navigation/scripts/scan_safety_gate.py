@@ -55,6 +55,12 @@ class ScanSafetyGate(Node):
             front=max(front, .38), half_width=max(half_width, .15))
         unitree_near = self.declare_parameter('unitree_near_required', False).value
         self.unitree_required = bool(unitree_near) or self.lidar_source == 'unitree'
+        self.near_monitor_only = self.declare_parameter('unitree_near_monitor_only', False).value
+        if self.near_monitor_only:
+            if self.lidar_source != 'unitree':
+                raise ValueError('Near-field monitor-only mode requires Unitree L1')
+            self.get_logger().warning('L1 原始近场独立刹车已关闭，常规扫描保护仍在运行')
+        self.near_braking = self.unitree_required and not self.near_monitor_only
         self.unitree_guard = UnitreeNearGuard(front=max(front, .38), half_width=max(half_width, .15))
         self.stop_front = float(self.declare_parameter('stop_front', front).value)
         self.stop_rear = float(self.declare_parameter('stop_rear', rear).value)
@@ -66,6 +72,11 @@ class ScanSafetyGate(Node):
         self.approach_observe_ms = 0.
         self.approach_pose_matched = False
         self.approach_height_points = None
+        self.crossing_conflict = False
+        self.crossing_pub = self.create_publisher(PointCloud2, '/navigation/crossing_motion', 1)
+        self.sent_crossing = False
+        self.inside_scan = 0
+        self.inside_measured = None
         self.memory_required = bool(self.declare_parameter('memory_required', True).value)
         self.memory_received = self.memory_stamp = -1.e30
         self.memory_frame = None
@@ -210,7 +221,20 @@ class ScanSafetyGate(Node):
             self.last_visibility_marker=time.monotonic()
             if self.lidar_source == 'hap':
                 self.publish_hap_blind_zone()
-            if self.unitree_required:
+            if self.near_monitor_only:
+                label = Marker()
+                label.header.frame_id = 'base_link'
+                label.ns = 'unitree_near_monitor_only'
+                label.type = Marker.TEXT_VIEW_FACING
+                label.pose.orientation.w = 1.
+                label.pose.position.z = .55
+                label.frame_locked = True
+                label.scale.z = .085
+                label.color.r, label.color.g, label.color.a = 1., .55, 1.
+                label.text = 'L1 NEAR BRAKE OFF'
+                label.lifetime.sec = 2
+                self.visibility_markers.publish(label)
+            elif self.unitree_required:
                 contact = Marker()
                 contact.header.frame_id = 'base_link'
                 contact.ns = 'unitree_near_contact'; contact.id = 0
@@ -273,7 +297,18 @@ class ScanSafetyGate(Node):
         self.forward_window.observe(
             observed, self.scan_stamp, self.scan_received,
             supported_frame=scan.header.frame_id == 'base_link')
-        self.obstacle_points = obstacle_points if scan.header.frame_id == 'base_link' else []
+        if scan.header.frame_id != 'base_link':
+            obstacle_points, endpoint_heights = [], None
+        self.obstacle_points = obstacle_points
+        self.endpoint_heights = endpoint_heights
+        inside = [i for i,(x,y) in enumerate(obstacle_points)
+                  if -self.stop_rear <= x <= self.stop_front and abs(y) <= self.stop_width]
+        entered = bool(inside) and not self.inside_scan
+        if bool(inside) != bool(self.inside_scan):
+            self.last_diagnostic = -1.e30
+        self.inside_scan = len(inside)
+        self.inside_measured = (sum(math.isfinite(endpoint_heights[i]) for i in inside)
+                                if endpoint_heights is not None else None)
         self.rear_observed = reverse_space_observed(
             self.obstacle_points+measured_floor_rays(scan),self.turn_half_length+self.turn_margin,
             self.turn_half_width+self.turn_margin)
@@ -290,6 +325,30 @@ class ScanSafetyGate(Node):
         self.approach_observe_ms = 1000.*(time.perf_counter()-observe_started)
         # Do not wait for the next velocity packet/timer to stop a new hazard.
         self.step(event_driven=True)
+        motion = self.approach.crossing.world_motion
+        if len(motion) or self.sent_crossing:
+            # Odometry XY and velocity at acquisition. Withdraw a track on
+            # its first miss, even if the following frame has no valid pose.
+            msg = PointCloud2()
+            msg.header.stamp = scan.header.stamp
+            msg.header.frame_id = self.ego_frame or ''
+            msg.height, msg.width, msg.point_step = 1, len(motion), 16
+            msg.row_step = msg.width * msg.point_step
+            msg.is_dense = True
+            msg.fields = [PointField(name=k, offset=i*4, datatype=PointField.FLOAT32, count=1)
+                          for i,k in enumerate(('x','y','vx','vy'))]
+            msg.data = array('B', motion.tobytes())
+            self.crossing_pub.publish(msg)
+            self.sent_crossing = bool(len(motion))
+        # Record the contact even when the upstream monitor already stopped.
+        if entered:
+            sample = next((i for i in inside if endpoint_heights is not None and
+                           math.isfinite(endpoint_heights[i])), inside[0])
+            x,y = obstacle_points[sample]
+            self.get_logger().info(
+                'Stop zone entered: stamp=%.6f bins=%d measured=%s sample_xy=(%.3f, %.3f)' %
+                (self.scan_stamp, self.inside_scan, self.inside_measured, x, y),
+                throttle_duration_sec=.25)
 
     def on_raw_cloud(self, message):
         stamp = message.header.stamp.sec + message.header.stamp.nanosec / 1.e9
@@ -328,11 +387,13 @@ class ScanSafetyGate(Node):
                 if self.ego_frame is not None and self.ego_frame != message.header.frame_id:
                     self.unitree_guard.invalidate()
                     self.pose_history.clear();self.approach.pose=None
+                    self.approach.crossing.reset()
                 self.ego_pose = (p.x,p.y,math.atan2(2*(q.w*q.z+q.x*q.y),
                                                   1-2*(q.y*q.y+q.z*q.z)))
                 self.ego_frame = message.header.frame_id
                 if self.pose_history and self.ego_stamp<self.pose_history[-1][0]:
                     self.pose_history.clear();self.approach.pose=None
+                    self.approach.crossing.reset()
                 if not self.pose_history or self.ego_stamp>self.pose_history[-1][0]:
                     self.pose_history.append((self.ego_stamp,self.ego_pose))
 
@@ -346,7 +407,7 @@ class ScanSafetyGate(Node):
         intended=tuple(caution*v for v in intended)
         ratio=braking_speed_scale(obstacles,*intended,half_length,half_width,max(0.,age), self.minimum_translation)
         ratio=min(ratio,self.approach.scale(intended[0],current,intended[1],intended[2],half_width))
-        if self.unitree_required:
+        if self.near_braking:
             native,_=self.unitree_guard.motion_scale(*intended,steady,self.unitree_pose(steady),
                 max(half_length,self.unitree_guard.front),max(half_width,self.unitree_guard.half_width), self.minimum_translation)
             ratio=min(ratio,native)
@@ -356,7 +417,9 @@ class ScanSafetyGate(Node):
                                        reserved+.20+self.approach.horizon)
             if math.isfinite(contact):
                 ratio=min(ratio,max(0.,min(1.,(contact-reserved-.20)/self.approach.horizon)))
-        return math.hypot(*intended[:2])*ratio>=self.minimum_translation-1.e-6
+        return (math.hypot(*intended[:2])*ratio>=self.minimum_translation-1.e-6 and
+                self.approach.moving_clear(*(ratio*v for v in intended),max(0.,age),
+                                           half_length,half_width))
 
     def on_unitree(self, message, kind):
         guard = self.unitree_guard
@@ -444,12 +507,16 @@ class ScanSafetyGate(Node):
         ratio = min(ratio,braking_speed_scale(
             obstacles,*command,length,width,max(0.,age), self.minimum_translation))
         native = 1.
-        if self.unitree_required:
+        if self.near_braking:
             native, _ = self.unitree_guard.motion_scale(
                 *command, steady, self.unitree_pose(steady),
                 max(length,self.unitree_guard.front),
                 max(width,self.unitree_guard.half_width), self.minimum_translation)
             ratio=min(ratio,native)
+        # Recheck forward closing motion at the actual combined speed.
+        if (0. < ratio < 1. and not self.approach.moving_clear(
+                *(ratio*v for v in command), max(0.,age), length, width)):
+            ratio = 0.
         return ratio,native
 
     def step(self, event_driven=False):
@@ -475,6 +542,12 @@ class ScanSafetyGate(Node):
             steady-self.memory_received<=.75 and -.05<=current-self.memory_stamp<=.75 and
             steady-self.ego_received<=.5 and -.05<=current-self.ego_stamp<=.5))
         unitree_reason = self.unitree_guard.reason(steady) if self.unitree_required else 'disabled'
+        # Monitor mode excludes raw geometry from motion decisions, while
+        # retaining stream, factory transform and pose validity checks.
+        if self.near_monitor_only and unitree_reason == 'none':
+            pose = self.unitree_pose(steady)
+            if pose is None or self.unitree_guard.geometry(steady, pose) is None:
+                unitree_reason = 'unitree_pose_unavailable'
         raw_reason = (unitree_reason if self.lidar_source == 'unitree' else
                       self.raw_guard.reason(current, steady))
         raw_valid = raw_reason == 'none'
@@ -513,8 +586,15 @@ class ScanSafetyGate(Node):
         # but no predicted walking/turning arc. Avoid starving scan callbacks
         # with repeated conversions of thousands of remembered points at rest.
         measured_speed=math.hypot(*self.ego_velocity[:2])
+        # A new turn command can precede the measured change in heading.
+        # Retain the original limits for that transition and for delayed odometry.
+        allow_straight_pass = (ready and steady-self.ego_received <= .15
+                               and -.05 <= current-self.ego_stamp <= .15
+                               and requested[0] > 0. and abs(requested[1]) <= .03
+                               and abs(requested[2]) <= .10)
         soft_target=(anticipated_clearance_limits(obstacles,half_length,half_width,
-            *self.ego_velocity,pure_turn=math.hypot(*requested[:2])<.01 and abs(requested[2])>1.e-6)
+            *self.ego_velocity,pure_turn=math.hypot(*requested[:2])<.01 and abs(requested[2])>1.e-6,
+            allow_straight_pass=allow_straight_pass)
             if moving else OPEN_SPEED_LIMITS)
         soft_limits=self.caution_envelope.update(soft_target,steady,measured_speed,self.ego_velocity[2],
             ready and moving and steady-self.ego_received<=.15)
@@ -530,7 +610,7 @@ class ScanSafetyGate(Node):
             *requested, steady, self.unitree_pose(steady),
             max(half_length, self.unitree_guard.front),
             max(half_width, self.unitree_guard.half_width), self.minimum_translation)
-            if self.unitree_required else (1., 'disabled'))
+            if self.near_braking else (1., 'disabled'))
         turn_clear = braking > 0. and unitree_scale > 0.
         if turn_clear != self.last_turn_clear:
             self.turn_status.publish(Bool(data=turn_clear))
@@ -567,8 +647,11 @@ class ScanSafetyGate(Node):
             obstacles,remembered,half_length,half_width,age,current,steady))
         startup_allowed=bool(self.startup.eligible(ramp_speed,plan_speed,
             plan_fresh and full_gait_feasible,steady) and full_gait_feasible)
-        ratio = min(braking, unitree_scale, self.approach.scale(
-            requested[0], current, requested[1], requested[2], half_width)) if permitted else 0.
+        scan_hit = []
+        scan_approach = (self.approach.scale(
+            requested[0], current, requested[1], requested[2], half_width,
+            first_hit=scan_hit) if permitted else 1.)
+        ratio = min(braking, unitree_scale, scan_approach) if permitted else 0.
         memory_scale = 1.
         if len(remembered) and math.hypot(requested[0],requested[1])>1.e-6:
             memory_pose_age=max(0.,age,current-self.ego_stamp)
@@ -580,12 +663,7 @@ class ScanSafetyGate(Node):
         turning = (fresh_command and finite_command and
                    math.hypot(self.command.linear.x, self.command.linear.y) <= 1.e-6 and
                    abs(self.command.angular.z) > 1.e-6)
-        turn_can_move = permitted and ratio > 1.e-6 and abs(requested[2]) > 1.e-6
-        turn_released = self.turn_recovery.allows(turning, turn_can_move, steady)
-        turn_waiting = turning and turn_can_move and not turn_released
         safe = tuple(ratio*x for x in requested)
-        if not turn_released:
-            safe = (0., 0., 0.)
         # A safety-limited trajectory below the usable walking speed is
         # infeasible, not a new steady walking command. Do not raise it to the
         # minimum: that would violate the contact prediction. Ordinary startup
@@ -595,7 +673,7 @@ class ScanSafetyGate(Node):
             # Only a shallow soft slowdown may cross the gait floor. Hard
             # braking reductions or an incoming surface keep immediate stops.
             permitted and ratio>=.75 and braking>=1.-1.e-6 and
-            unitree_scale>=1.-1.e-6 and self.approach.closing<=.2 and turn_released and
+            unitree_scale>=1.-1.e-6 and self.approach.closing<=.2 and
             math.hypot(*self.last_sent_command[:2])>1.e-6,
             math.hypot(*self.last_sent_command[:2]))
         if transition_allowed!=self.last_gait_transition:
@@ -615,19 +693,42 @@ class ScanSafetyGate(Node):
         translation_can_move = translating and permitted and safe_speed > 1.e-6 and not below_gait
         translation_waiting = not self.translation_recovery.allows(
             translation_can_move, True, self.scan_stamp, observed=self.front_observed)
-        if below_gait or translation_waiting:
+        # During a walk-to-pivot handoff the smoother can still carry a
+        # little forward velocity. A soft yaw limit can then put translation
+        # below the gait floor. Drop that residual, never start or reverse a
+        # turn here. Both the incoming arc and the actual pivot must be safe.
+        pivot_handoff = (
+            below_gait and ratio >= 1. and caution < 1. and
+            self.front_observed and age <= .15 and self.approach.closing <= 0. and
+            0. < self.command.linear.x < self.minimum_translation and
+            abs(self.command.linear.y) <= 1.e-6 and plan_speed <= 1.e-6 and
+            plan_fresh and steady-self.planned_received <= .10 and
+            steady-self.ego_received <= .15 and -.05 <= current-self.ego_stamp <= .15 and
+            math.isfinite(plan.angular.z) and safe[2]*plan.angular.z > 0. and
+            safe[2]*self.last_sent_command[2] > 0.)
+        if pivot_handoff:
+            _, pivot_cap = anticipated_clearance_limits(
+                obstacles, half_length, half_width, *self.ego_velocity, pure_turn=True)
+            yaw = min(abs(safe[2]), abs(plan.angular.z),
+                      abs(self.last_sent_command[2]), pivot_cap)
+            safe = (0., 0., math.copysign(yaw, safe[2]))
+            turning = True
+        elif below_gait or translation_waiting:
             safe = (0., 0., 0.)
-        limited = (not permitted or ratio < 1. or caution < 1. or not turn_released or
-                   translation_waiting)
+        limited = not permitted or ratio < 1. or caution < 1. or translation_waiting
         output = Twist()
         recovered, ramp_armed = self.recovery.preview(safe, steady, limited)
         # Axis-wise recovery changes curvature. Check that exact command, then
         # uniformly reduce the checked arc; never emit an unchecked transition.
         final_ratio = 1. if permitted else 0.
         unitree_recovery_scale = 1.
-        if recovered != safe and any(abs(x) > 1.e-6 for x in recovered) and permitted:
+        has_motion = self.approach.closing > 0.
+        if (recovered != safe or has_motion or pivot_handoff) and any(
+                abs(x) > 1.e-6 for x in recovered) and permitted:
             bounds=(current,steady,obstacles,half_length,half_width,age)
             final_ratio,unitree_recovery_scale=self.check_recovery_arc(recovered,*bounds)
+            if pivot_handoff and final_ratio < 1.:
+                final_ratio = 0.
             # A blocked interpolation need not veto a smaller command on
             # the original safe arc. Never bypass the initial hold, gait,
             # fresh data, or actual braking checks. Pure turns need no retry.
@@ -644,6 +745,17 @@ class ScanSafetyGate(Node):
                 and not startup_allowed):
             checked = (0., 0., 0.)
             below_gait = True
+        if permitted and translating and final_ratio < 1. and not any(checked):
+            self.translation_recovery.block()
+        # A moving return can veto a pivot only at the final arc check. Test
+        # the ramp even while waiting, so that a second veto resets clearance.
+        # Timer ticks on the same laser frame are not new observations.
+        turn_can_move = permitted and ratio > 1.e-6 and final_ratio > 1.e-6 and abs(checked[2]) > 1.e-6
+        turn_released = self.turn_recovery.allows(turning, turn_can_move, self.scan_stamp)
+        turn_waiting = turning and turn_can_move and not turn_released
+        if not turn_released:
+            checked = (0., 0., 0.)
+            ramp_armed = True
         if math.hypot(*checked[:2])<=1.e-6:
             self.gait_transition.reset()
         output.linear.x, output.linear.y, output.angular.z = checked
@@ -658,7 +770,7 @@ class ScanSafetyGate(Node):
             reason = unitree_motion_reason
         if not self.motion_enabled:
             reason = 'motion_disabled'
-        if reason == 'none' and below_gait:
+        if reason == 'none' and below_gait and not pivot_handoff:
             reason = 'execution_below_gait'
         if reason == 'none' and not reverse_visible:
             reason = 'rear_unobserved'
@@ -680,8 +792,9 @@ class ScanSafetyGate(Node):
                 reason = 'forward_observation_pending'
             else:
                 reason = 'recovery_ramp'
-        if (input_moving and not any(abs(x) > 1.e-6 for x in command) and
-                any(abs(x) > 1.e-6 for x in self.last_sent_command)):
+        stop_pulse = (input_moving and not any(abs(x) > 1.e-6 for x in command) and
+                      any(abs(x) > 1.e-6 for x in self.last_sent_command))
+        if stop_pulse:
             self.stop_pulses += 1
         if (ready and plan_fresh and fresh_command and input_moving and not any(command)
                 and reason in ('execution_below_gait', 'approach_contact', 'recovery_arc_blocked',
@@ -709,6 +822,16 @@ class ScanSafetyGate(Node):
                 feedback.twist = plan
                 self.rejected_gait_pub.publish(feedback)
         reason_changed = reason != self.last_stop_reason
+        # Keep the crossing advisory as early as the independent native guard
+        # even with a shorter stop polygon. It never caps the command.
+        advisory_front = max(half_length, self.unitree_guard.front) if self.unitree_required else half_length
+        crossing_contact = (self.approach.crossing.contact(
+            *requested, advisory_front, half_width, self.approach.crossing.horizon)
+            if moving else math.inf)
+        crossing_conflict = math.isfinite(crossing_contact)
+        if crossing_conflict != self.crossing_conflict:
+            self.crossing_conflict = crossing_conflict
+            self.last_diagnostic = -1.e30
         if reason_changed and input_moving and reason != 'none':
             raw_inside=sum(abs(x)<=half_length and abs(y)<=half_width
                            for x,y in self.obstacle_points)
@@ -716,22 +839,25 @@ class ScanSafetyGate(Node):
                                               (np.abs(remembered[:,1])<=half_width)))
             self.get_logger().info(
                 'Motion limited: %s, scan_age=%.3f s, input=(%.3f, %.3f), output=(%.3f, %.3f), '
-                'inside_scan=%d inside_memory=%d scales(caution/braking/approach/native/recovery)='
+                'inside_scan=%d inside_memory=%d measured_inside=%s crossing_ttc=%s '
+                'scales(caution/braking/approach/native/recovery)='
                 '(%.3f/%.3f/%.3f/%.3f/%.3f), closing=%.3f m/s startup=%s' %
                 (reason, age, self.command.linear.x, self.command.angular.z,
                  command[0], command[2],raw_inside,memory_inside,
+                 self.inside_measured, round(crossing_contact,3) if crossing_conflict else None,
                  caution,braking,ratio,unitree_scale,final_ratio,self.approach.closing,
                  startup_allowed), throttle_duration_sec=.5)
         self.last_stop_reason = reason
         step_ms = 1000. * (time.perf_counter() - step_started)
         self.max_step_ms = max(self.max_step_ms, step_ms)
-        if reason_changed or steady-self.last_diagnostic >= .5:
+        if stop_pulse or reason_changed or steady-self.last_diagnostic >= .5:
             self.last_diagnostic = steady
             self.diagnostics.publish(String(data=json.dumps({
                 'scan_valid': bool(valid), 'footprint_valid': bool(footprint_valid),
                 'raw_lidar_valid': raw_valid, 'raw_lidar_reason': raw_reason,
                 'unitree_required': self.unitree_required, 'unitree_reason': unitree_reason,
-                'unitree_policy': 'directional_braking_v2',
+                'unitree_policy': 'monitor_only' if self.near_monitor_only else 'directional_braking_v2',
+                'unitree_near_braking': self.near_braking,
                 'unitree_braking_scale': round(unitree_scale, 3),
                 'unitree_motion_reason': unitree_motion_reason,
                 'unitree_recovery_scale': round(unitree_recovery_scale, 3),
@@ -757,13 +883,19 @@ class ScanSafetyGate(Node):
                 'footprint_receive_age': round(steady-self.footprint_received, 3),
                 'command_receive_age': round(steady-self.command_received, 3),
                 'memory_approach_scale': round(memory_scale,3),
+                'scan_approach_scale': round(scan_approach,3),
                 'command_fresh': bool(fresh_command), 'hard_zone_clear': bool(hard_clear),
                 'turn_clear': bool(turn_clear), 'scan_age': round(age, 3),
                 'scan_memory_braking_scale': round(braking, 3),
                 'caution_scale': round(caution, 3), 'approach_braking_scale': round(ratio, 3),
                 'recovery_check_scale': round(final_ratio, 3),
                 'external_closing_speed': round(self.approach.closing, 3),
+                'crossing_points': len(self.approach.crossing.points),
+                'crossing_contact_from_scan_s': round(crossing_contact,3) if crossing_conflict else None,
+                'scan_bins_inside_stop_zone': self.inside_scan,
+                'measured_inside_stop_zone': self.inside_measured,
                 'below_gait_after_safety': bool(below_gait),
+                'pivot_handoff': bool(pivot_handoff),
                 'startup_policy':'verified_intent_window_v1',
                 'startup_allowed':startup_allowed,
                 'gait_transition_allowed':bool(transition_allowed),
@@ -790,6 +922,27 @@ class ScanSafetyGate(Node):
             self.recovery.commit(command, steady, ramp_armed or final_ratio < 1.)
             if (self.front_observed and valid) or not any(command):
                 self.last_observed_command = command
+        if stop_pulse:
+            # Identify the actual limiting endpoint, even if a nearer return
+            # outside this arc would otherwise dominate the diagnostics.
+            detail = ''
+            if scan_hit and scan_approach < 1.:
+                index, contact_time = scan_hit[0]
+                x, y = self.obstacle_points[index]
+                height = (self.endpoint_heights[index] if self.endpoint_heights is not None
+                          else math.nan)
+                detail = (' scan_hit_xyh=(%.3f,%.3f,%.3f) contact_s=%.3f '
+                          'hit_closing=%.3f pose_matched=%s' %
+                          (x, y, height, contact_time, self.approach.rates[index],
+                           self.approach_pose_matched))
+            self.get_logger().info(
+                'Motion stop #%d: %s scan=%.6f plan=(%.3f,%.3f) plan_age=%.3f '
+                'input=(%.3f,%.3f) measured=(%.3f,%.3f) scan_scale=%.3f memory_scale=%.3f '
+                'brake=%.3f native=%.3f recovery=%.3f rear_observed=%s' %
+                (self.stop_pulses, reason, self.scan_stamp, plan.linear.x, plan.angular.z,
+                 steady-self.planned_received, self.command.linear.x, self.command.angular.z,
+                 self.ego_velocity[0], self.ego_velocity[2], scan_approach, memory_scale,
+                 braking, unitree_scale, final_ratio, self.rear_observed) + detail)
 
 
 def main():

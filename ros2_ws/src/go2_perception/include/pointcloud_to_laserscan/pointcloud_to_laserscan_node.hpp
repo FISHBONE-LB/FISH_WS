@@ -42,6 +42,7 @@
 #define POINTCLOUD_TO_LASERSCAN__POINTCLOUD_TO_LASERSCAN_NODE_HPP_
 
 #include <memory>
+#include <optional>
 #include <deque>
 #include <string>
 
@@ -86,6 +87,24 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr ground_plane_pub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr ground_pose_sub_;
   std::deque<nav_msgs::msg::Odometry::ConstSharedPtr> ground_poses_;
+  // A late odometry callback may complete one XYZ observation. The two
+  // LaserScans never wait for this queue.
+  struct Observation
+  {
+    std_msgs::msg::Header header;
+    std::vector<FrontLowReturnHistory::Point> hits;
+    std::vector<Eigen::Vector3d> samples;
+    GroundPlane ground;
+    bool positive_only;
+    bool unclassified;
+  };
+  std::optional<Observation> pending_observation_;
+  rclcpp::TimerBase::SharedPtr observation_timer_;
+  void bodyPose(const nav_msgs::msg::Odometry & pose, const std::string & frame,
+    Eigen::Matrix3d & rotation, Eigen::Vector3d & translation);
+  void finishPending(const nav_msgs::msg::Odometry * pose = nullptr);
+  void publishObservation(Observation & observation, bool measured,
+    const Eigen::Matrix3d & rotation, const Eigen::Vector3d & translation);
   ReferencedGroundTracker referenced_ground_tracker_;
   // An observed local floor may classify positive endpoints while occluded.
   // It never supplies fresh ground/free-space evidence in this mode.

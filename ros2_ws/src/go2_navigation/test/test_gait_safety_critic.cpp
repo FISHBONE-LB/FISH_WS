@@ -7,6 +7,7 @@
 #include <thread>
 #include "gtest/gtest.h"
 #include "go2_navigation/execution_safety.hpp"
+#include "go2_navigation/crossing_preference.hpp"
 #include "go2_navigation/turn_recovery_search.hpp"
 #include "dwb_core/exceptions.hpp"
 #include "dwb_core/trajectory_critic.hpp"
@@ -15,6 +16,86 @@
 #include "pluginlib/class_loader.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
+
+TEST(CrossingPreference, FavorsPassingAtSpeedAndDropsStaleOrInvalidHints)
+{
+  using go2_navigation::CrossingPreference;
+  CrossingPreference preference;
+  auto cloud = std::make_shared<CrossingPreference::Cloud>();
+  cloud->header.frame_id = "odom_lio";
+  cloud->header.stamp.sec = 10;
+  cloud->width = cloud->height = 1;
+  cloud->point_step = cloud->row_step = 16;
+  for (const auto name : {"x","y","vx","vy"}) {
+    sensor_msgs::msg::PointField field;
+    field.name = name;
+    field.offset = cloud->fields.size()*4;
+    field.datatype = sensor_msgs::msg::PointField::FLOAT32;
+    field.count = 1;
+    cloud->fields.push_back(field);
+  }
+  const float data[4] = {1.2f, 1.1f, 0.f, -.85f};
+  cloud->data.resize(sizeof(data));
+  std::memcpy(cloud->data.data(), data, sizeof(data));
+  geometry_msgs::msg::Pose2D pose;
+  auto prepare = [&](double time) {
+      preference.prepare(cloud, "odom_lio", time, pose, .85, .38, .175, 0.);
+    };
+  prepare(10.05);
+  ASSERT_TRUE(preference.active());
+  dwb_msgs::msg::Trajectory2D straight, curve;
+  straight.velocity.x = .85;
+  curve.velocity.x = .85;
+  curve.velocity.theta = .95;
+  for (int i=0; i<=32; ++i) {
+    const double t=.05*i;
+    geometry_msgs::msg::Pose2D p;
+    p.x=.85*t;
+    straight.poses.push_back(p);
+    straight.time_offsets.push_back(rclcpp::Duration::from_seconds(t));
+    p.theta=.95*t;
+    p.x=.85*std::sin(p.theta)/.95;
+    p.y=.85*(1.-std::cos(p.theta))/.95;
+    curve.poses.push_back(p);
+  }
+  curve.time_offsets = straight.time_offsets;
+  EXPECT_LT(preference.cost(curve),preference.cost(straight));
+  curve.poses.push_back(curve.poses.back());
+  EXPECT_LT(preference.cost(curve),preference.cost(straight));
+  auto loop = curve;
+  loop.poses[24].theta = 1.6;
+  EXPECT_EQ(preference.cost(loop),preference.cost(straight));
+  auto opposite = curve;
+  opposite.velocity.theta *= -1.;
+  for (auto & q : opposite.poses) {
+    q.theta *= -1.;
+    q.y *= -1.;
+  }
+  EXPECT_EQ(preference.cost(opposite),preference.cost(straight));
+  curve.velocity.x = .35;
+  EXPECT_EQ(preference.cost(curve),preference.cost(straight));
+  prepare(10.21);
+  EXPECT_FALSE(preference.active());
+  EXPECT_EQ(preference.cost(straight),0.);
+  prepare(9.99);
+  EXPECT_FALSE(preference.active());
+  cloud->header.frame_id="map";
+  prepare(10.05);
+  EXPECT_FALSE(preference.active());
+  cloud->header.frame_id="odom_lio";
+  cloud->data.clear();
+  prepare(10.05);
+  EXPECT_FALSE(preference.active());
+  // Two opposing crossings must not bias DWB toward either side.
+  const float both[] = {1.2f, 1.1f, 0.f, -.85f, 1.2f, -1.1f, 0.f, .85f};
+  cloud->width = 2;
+  cloud->row_step = sizeof(both);
+  cloud->data.resize(sizeof(both));
+  std::memcpy(cloud->data.data(), both, sizeof(both));
+  prepare(10.05);
+  EXPECT_FALSE(preference.active());
+  EXPECT_EQ(preference.cost(opposite),0.);
+}
 
 class CriticCostmap : public nav2_costmap_2d::Costmap2DROS
 {
@@ -76,6 +157,50 @@ TEST(ExecutionAvoidance, MeasuredRearFloorEnablesVisibilityWithoutErasingObstacl
   c.points={{-.40,0.}};
   EXPECT_FALSE(c.allows(-.24,0.,0.));
   c.points.clear();c.observed_rays.clear();EXPECT_FALSE(c.allows(-.24,0.,0.));
+}
+
+TEST(ExecutionAvoidance, RadialStoppingToleranceFitsBetweenObservedCorners)
+{
+  using namespace go2_navigation;
+  const auto shifted = [](double retreat) {
+      return std::vector<ObstaclePoint>{{.107 + retreat, .388}, {.225 + retreat, .346},
+        {-.381 + retreat, .378}, {.466 + retreat, -.210}};
+    };
+  EXPECT_FALSE(reposition_pivot_clear(shifted(0.), M_PI, .38, .175));
+  EXPECT_FALSE(reposition_pivot_clear(shifted(.20), M_PI, .38, .175));
+  EXPECT_FALSE(execution_arc_clear(shifted(.13), 0., 0., M_PI, .41, .205, 1.));
+  for (const double angle : {M_PI, -M_PI}) {
+    EXPECT_TRUE(reposition_pivot_clear(shifted(.13), angle, .38, .175));
+    // Closer than the full three-centimetre stopping tolerance.
+    auto blocked = shifted(.13);
+    blocked.push_back({.44, 0.});
+    EXPECT_FALSE(reposition_pivot_clear(blocked, angle, .38, .175));
+  }
+}
+
+TEST(ExecutionAvoidance, PreferGaitReserveWithoutRejectingFeasibleArcs)
+{
+  go2_navigation::ExecutionContext context;
+  context.enabled = context.ready = true;
+  context.half_length = .38;
+  context.half_width = .175;
+  context.scan_age = .10;
+  double cost = 0.;
+  for (const bool remembered : {false, true}) {
+    auto & source = remembered ? context.memory : context.raw;
+    context.points = source = {{.72, 0.}};
+    ASSERT_TRUE(context.allows(.22, 0., 0., &cost));
+    EXPECT_GT(cost, 0.);
+    ASSERT_TRUE(context.allows(.22, 0., .70, &cost));
+    EXPECT_DOUBLE_EQ(cost, 0.);
+    ASSERT_TRUE(context.allows(0., 0., .70, &cost));
+    EXPECT_DOUBLE_EQ(cost, 0.);
+    for (double x = .40; x < 1.20; x += .01) {
+      context.points = source = {{x, 0.}};
+      EXPECT_EQ(context.allows(.4, 0., .28, &cost), context.allows(.4, 0., .28));
+    }
+    source.clear();
+  }
 }
 
 TEST(GaitSafetyCritics, SoftCornerCostDoesNotCloseADoorButHardCollisionStillRejects)
@@ -267,6 +392,44 @@ TEST(ExecutionAvoidance, FactoryNearReturnIsCheckedBeforeSelectingWalkingAndPivo
   EXPECT_FALSE(context.pivot_clear(-3.141592653589793));
   context.native.clear();
   EXPECT_TRUE(context.allows(.24,0.,0.));
+}
+
+TEST(ExecutionAvoidance, ShortBodyDoesNotShortenTheIndependentNearGuard)
+{
+  go2_navigation::ExecutionContext context;
+  context.enabled = context.ready = true;
+  context.half_length = .30;
+  context.half_width = .175;
+  context.native_age = .20;
+  context.scan_age = .10;
+  context.native = context.points = {{.53, .12}};
+  // With the 60 cm body check alone this walking gait appears clear.
+  EXPECT_TRUE(go2_navigation::execution_arc_clear(context.native, .30, 0., 0., .31, .185, .62));
+  EXPECT_FALSE(context.allows(.30, 0., 0.));
+  EXPECT_TRUE(context.allows(.30, 0., -.70));
+  context.native = context.points = {{.40, .15}};
+  EXPECT_FALSE(context.pivot_clear(-.30));
+  EXPECT_TRUE(context.pivot_clear(.30));
+  EXPECT_TRUE(context.allows(0., 0., .70));
+  EXPECT_FALSE(context.allows(0., 0., -.70));
+  context.native.clear();
+  context.points = context.raw = {{.40, .15}};
+  EXPECT_TRUE(context.pivot_clear(-.30));
+}
+
+TEST(ExecutionAvoidance, PreferAnEqualSpeedArcBeforeThePoleEntersTheBrakingSweep)
+{
+  go2_navigation::ExecutionContext context;
+  context.enabled = context.ready = true;
+  context.half_length = .30;
+  context.half_width = .175;
+  context.native_age = .20;
+  context.native = context.points = {{.68, .13}};
+  double straight = 0., away = 0.;
+  ASSERT_TRUE(context.allows(.40, 0., 0., &straight));
+  ASSERT_TRUE(context.allows(.40, 0., -.50, &away));
+  EXPECT_GT(straight, away);
+  EXPECT_DOUBLE_EQ(away, 0.);
 }
 
 TEST(ExecutionAvoidance, FullPivotIncludesTheForwardGuardOutsideTheBodyRectangle)

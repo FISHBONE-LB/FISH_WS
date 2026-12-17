@@ -61,7 +61,24 @@ private:
     }
     const auto & p=pose.pose.position;
     const auto context=safety_->snapshot(global_frame_,p.x,p.y,tf2::getYaw(pose.pose.orientation));
-    if (!context.ready || !context.pivot_clear(remaining)) {return false;}
+    if (!context.ready) {
+      RCLCPP_WARN(logger_, "Recovery turn unavailable: stale or missing observations");
+      return false;
+    }
+    if (!context.pivot_clear(remaining)) {
+      const auto blocked_by = [&](const auto & points) {
+          return !execution_arc_clear(points, 0., 0., remaining,
+            context.half_length, context.half_width, 1.);
+        };
+      RCLCPP_WARN(logger_,
+        "Recovery sweep %.2f rad blocked: scan=%d memory=%d native=%d forward_guard=%d",
+        remaining, blocked_by(context.raw), blocked_by(context.memory),
+        !context.native_clear(0., 0., remaining, 1.),
+        context.near_guard_half_width > 0. && std::isfinite(execution_arc_contact_time(
+          context.raw, 0., 0., remaining, (context.near_guard_end-context.near_guard_start)*.5,
+          context.near_guard_half_width, 1., (context.near_guard_start+context.near_guard_end)*.5, true)));
+      return false;
+    }
     // Check a gait-feasible speed before publishing any recovery command.
     // The final gate still independently checks every command and new return.
     const auto limits=clearance_limits(context.points,context.half_length,context.half_width,true);
@@ -73,6 +90,7 @@ private:
         return true;
       }
     }
+    RCLCPP_WARN(logger_, "Recovery turn has no executable yaw rate up to %.2f rad/s", upper);
     return false;
   }
   nav2_behaviors::Status blocked()

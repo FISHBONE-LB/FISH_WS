@@ -16,11 +16,11 @@ collision_monitor:
     stop_pub_timeout: 1.0
     polygons: [EmergencyStop, FootprintApproach]
     EmergencyStop:
-      # Protected body: +/-0.38 x +/-0.175 m.
+      # Protected body: +/-0.30 x +/-0.175 m.
       # The final gate checks the speed-dependent braking arc beyond it,
       # rather than blocking a safe away-turn with a larger fixed rectangle.
       type: polygon
-      points: [0.38, 0.175, 0.38, -0.175, -0.38, -0.175, -0.38, 0.175]
+      points: [0.30, 0.175, 0.30, -0.175, -0.30, -0.175, -0.30, 0.175]
       action_type: stop
       # Humble uses count > max_points for STOP: one chair-leg return stops.
       max_points: 0

@@ -25,12 +25,14 @@ class SafetyGeometryTests(unittest.TestCase):
         self.assertNotIn('ObstacleFootprint',
                          document['controller_server']['ros__parameters']['FollowPath']['critics'])
         front, rear, half_width = configured_protection(config)
-        self.assertEqual((front, rear, half_width), (.38, .38, .175))
+        self.assertEqual((front, rear, half_width), (.30, .30, .175))
         self.assertEqual(collision_monitor_parameters(config),
                          {'EmergencyStop.enabled': True, 'FootprintApproach.enabled': True,
-                          'EmergencyStop.points': rectangle_points(.38, .38, .175)})
+                          'EmergencyStop.points': rectangle_points(.30, .30, .175)})
         stop = yaml.safe_load((root/'go2_lio_navigation/config/collision_monitor.yaml').read_text())
-        self.assertTrue(stop['collision_monitor']['ros__parameters']['EmergencyStop']['enabled'])
+        emergency = stop['collision_monitor']['ros__parameters']['EmergencyStop']
+        self.assertTrue(emergency['enabled'])
+        self.assertEqual(emergency['points'], rectangle_points(front, rear, half_width))
         self.assertTrue(stop['collision_monitor']['ros__parameters']['FootprintApproach']['enabled'])
         self.assertEqual(stop['collision_monitor']['ros__parameters']['FootprintApproach']['footprint_topic'],
                          '/safety/body_footprint')
@@ -41,10 +43,10 @@ class SafetyGeometryTests(unittest.TestCase):
         document['physical_safety']['ros__parameters']['collision_model'] = 'rectangle'
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder)/'params.yaml';config.write_text(yaml.safe_dump(document))
-            self.assertEqual(configured_protection(config), (.38, .38, .175))
+            self.assertEqual(configured_protection(config), (.30, .30, .175))
             self.assertEqual(collision_monitor_parameters(config), {
                 'EmergencyStop.enabled': True, 'FootprintApproach.enabled': True,
-                'EmergencyStop.points': rectangle_points(.38, .38, .175)})
+                'EmergencyStop.points': rectangle_points(.30, .30, .175)})
 
     def test_point_planning_without_physical_safety_cannot_disable_stopping(self):
         p={'footprint':[[0.,0.]]*4, 'footprint_padding':0.}

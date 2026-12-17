@@ -126,6 +126,9 @@ def launch_stack(context):
     acquire_single_instance_lock()
     source = LaunchConfiguration("lidar_source").perform(context)
     unitree = source == "unitree"
+    monitor_only = LaunchConfiguration("unitree_near_monitor_only").perform(context)
+    if monitor_only == "true" and not unitree:
+        raise ValueError("Near-field monitor-only mode requires Unitree L1")
     sensor_frame = "unitree_lidar_aligned" if unitree else "livox_frame"
     sensor_x = str(TRANSLATION[0]) if unitree else LaunchConfiguration("hap_x")
     sensor_x_parameter = float(sensor_x) if unitree else typed_float("hap_x")
@@ -365,6 +368,7 @@ def launch_stack(context):
         "lio_mode": "true",
         "use_obstacle_memory": LaunchConfiguration("use_obstacle_memory"),
         "lidar_source": source,
+        "unitree_near_monitor_only": monitor_only,
         "sensor_x": sensor_x,
         "controller_mode": LaunchConfiguration("controller_mode"),
         "use_composition": LaunchConfiguration("nav2_use_composition"),
@@ -381,6 +385,7 @@ def launch_stack(context):
                      "motion_enabled": ParameterValue(LaunchConfiguration("enable_go2_base"),
                                                        value_type=bool),
                      "unitree_near_required": True,
+                     "unitree_near_monitor_only": monitor_only == "true",
                      "memory_required": ParameterValue(LaunchConfiguration("use_obstacle_memory"),value_type=bool),
                      "raw_sensor_x": sensor_x_parameter}],
     )
@@ -450,6 +455,7 @@ def generate_launch_description():
     nav_share = get_package_share_directory("go2_navigation")
     return LaunchDescription([
         DeclareLaunchArgument("lidar_source", default_value="unitree", choices=["unitree", "hap"]),
+        DeclareLaunchArgument("unitree_near_monitor_only", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("use_rviz", default_value="false"),
         DeclareLaunchArgument(

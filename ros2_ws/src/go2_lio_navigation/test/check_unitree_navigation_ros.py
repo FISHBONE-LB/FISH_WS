@@ -8,6 +8,7 @@ import math
 import os
 import signal
 import subprocess
+import sys
 import time
 
 import numpy as np
@@ -172,6 +173,9 @@ def main():
     args = ['ros2', 'launch', 'go2_lio_navigation', 'go2_lio_navigation.launch.py',
             'enable_go2_base:=false', 'use_rviz:=false', 'enable_nav2:=true',
             ]  # Exercise the production default, including clean shutdown.
+    monitor_only = '--near-monitor-only' in sys.argv
+    if monitor_only:
+        args.append('unitree_near_monitor_only:=true')
     process = subprocess.Popen(args, start_new_session=True)
     try:
         wait_for(lambda: matching_scans() and state['/scan'].header.stamp in ray_stamps and
@@ -189,7 +193,7 @@ def main():
             names=['FollowPath.execution_safety.unitree_constraints_required',
                    'FollowPath.execution_safety.memory_required']))
         wait_for(required.done,2.)
-        assert required.result().values[0].bool_value
+        assert required.result().values[0].bool_value == (not monitor_only)
         assert required.result().values[1].bool_value
         node.destroy_client(parameters)
         assert 'obstacle_memory' in node.get_node_names()
@@ -202,8 +206,11 @@ def main():
             ('/local_costmap/local_costmap/get_parameters',
              ['traversability_layer.map_topic','obstacle_layer.plugin'],
              ['/safety/navigation_local','go2_navigation::CurrentObstacleLayer']),
-            ('/scan_safety_gate/get_parameters',['memory_required'],[True]),
-            ('/behavior_server/get_parameters',['spin.execution_safety.memory_required'],[True]),
+            ('/scan_safety_gate/get_parameters',
+             ['memory_required', 'unitree_near_monitor_only'], [True, monitor_only]),
+            ('/behavior_server/get_parameters',
+             ['spin.execution_safety.memory_required', 'spin.execution_safety.unitree_constraints_required'],
+             [True, not monitor_only]),
             ('/planner_server/get_parameters',['GridBased.plugin'],['nav2_smac_planner/SmacPlannerLattice']),
         ):
             client=node.create_client(GetParameters,service)
@@ -214,7 +221,8 @@ def main():
                      4:parameter.string_value}.get(parameter.type)
                 assert got==want,(service,names,got,want)
             node.destroy_client(client)
-        print('PASS production default: confirmed obstacle memory, shared 10 m map and current scans',flush=True)
+        print('PASS controller, spin and gate agree on near monitor mode', monitor_only, flush=True)
+        print('PASS confirmed obstacle memory, shared 10 m map and current scans',flush=True)
         assert not nearby_hit()
         assert not any(math.isfinite(v) and v<.35 for v in state['/scan_safety'].ranges)
         assert node.count_publishers('/livox/lidar') == 0

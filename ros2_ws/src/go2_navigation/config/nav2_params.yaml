@@ -542,10 +542,10 @@ velocity_smoother:
     velocity_timeout: 0.5
 
 # Physical emergency envelope, independent of the point planning model.
-# Protected width is 35 cm, with the existing 76 cm length.
+# Configured yellow frame: 60 cm long and 35 cm wide, centred on base_link.
 physical_safety:
   ros__parameters:
-    # Use the real body envelope for execution, independently of point planning.
+    # Raw lidar near-field protection is independent of this rectangle.
     collision_model: rectangle
-    footprint: "[[0.38, 0.175], [0.38, -0.175], [-0.38, -0.175], [-0.38, 0.175]]"
+    footprint: "[[0.30, 0.175], [0.30, -0.175], [-0.30, -0.175], [-0.30, 0.175]]"
     footprint_padding: 0.0

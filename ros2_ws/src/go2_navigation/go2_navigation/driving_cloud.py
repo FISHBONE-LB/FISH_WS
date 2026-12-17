@@ -362,18 +362,23 @@ class RollingLiveVoxels:
         self.confirmed = np.empty((0, 4))
 
     def _retain(self, samples, stamp):
+        previous = self.confirmed
+        self.confirmed = np.empty((0, 4))
         memory = self.memory
         if memory is None or not memory.width:
             return np.empty((0, 4))
         age = stamp - Time.from_msg(memory.header.stamp).nanoseconds
         if abs(age) > 400_000_000:
             return np.empty((0, 4))
-        cells = cloud_coordinates(memory, ('x','y','z_min','z_max'))
+        names = ('x','y','z_min','z_max')
+        if any(field.name == 'merged_wall' for field in memory.fields):
+            names += ('merged_wall',)
+        cells = cloud_coordinates(memory, names)
         if not len(cells):
             return np.empty((0, 4))
         # Match the original endpoints, before rounding to RViz box centres.
         # Empty vertical space between returns must never become a solid wall.
-        candidates = np.concatenate((samples, self.confirmed))
+        candidates = np.concatenate((samples, previous))
         keys = xy_keys(np.vstack((cells[:, :2], candidates[:, :2])), .05)
         occupied, lookup = np.unique(keys[:len(cells)], return_index=True)
         wanted = keys[len(cells):]
@@ -384,7 +389,13 @@ class RollingLiveVoxels:
                      (candidates[:, 2] <= bounds[:, 3] + .001))
         retained = candidates[supported]
         _, first = reference_voxel_indices(retained[:, :3], LIVE_SIZE, 6000)
-        return retained[first]
+        # A wall merge only affects rendering of retained samples. Preserve
+        # the original measurements for immediate restoration and always
+        # draw the recent scans, even if an older projection is in flight.
+        self.confirmed = retained[first]
+        if len(names) == 5:
+            return self.confirmed[bounds[supported, 4][first] == 0.]
+        return self.confirmed
 
     def update(self, message, ground, transform):
         stamp = Time.from_msg(message.header.stamp).nanoseconds
@@ -400,8 +411,8 @@ class RollingLiveVoxels:
         # Several recent frames bridge the delay until a second observation
         # confirms a cell. New measurements take precedence over old colours.
         recent = np.concatenate([a for _,a in reversed(self.frames)])
-        self.confirmed = self._retain(recent, stamp)
-        samples = np.concatenate((recent, self.confirmed))
+        visible = self._retain(recent, stamp)
+        samples = np.concatenate((recent, visible))
         header = Header(stamp=message.header.stamp, frame_id='odom_lio')
         return height_voxels(header, samples[:, :3], samples[:, 3], LIVE_SIZE, 6000)
 

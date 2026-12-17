@@ -17,6 +17,7 @@ import numpy as np
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from unitree_near_guard import ROTATION, TRANSLATION
+from go2_navigation.safety_geometry import configured_protection
 import rclpy
 from geometry_msgs.msg import TwistStamped, Twist, PolygonStamped, Point32
 from nav_msgs.msg import Odometry
@@ -29,6 +30,9 @@ from rclpy.qos import qos_profile_sensor_data
 
 def main():
     root = Path(__file__).resolve().parents[4]
+    front, rear, half_width = configured_protection()
+    wall_bin = round(math.atan2(.25, front-.08) / .01)
+    wall_range = .25 / math.sin(wall_bin * .01)
     rclpy.init()
     n = rclpy.create_node('dynamic_safety_isolated_fixture')
     children = []
@@ -56,7 +60,8 @@ def main():
     state = dict(raw='clear', obstacle=None, scan_enabled=True, moving_feedback=True,
                  vx=.6, vy=0., wz=0., corridor=False)
     state['unitree'] = 'clear'
-    state.update(planned=None, side_point=False,height_evidence=None,height_sweep=None,sweep_index=0)
+    state.update(planned=None, side_point=False,height_evidence=None,height_sweep=None,sweep_index=0,
+                 crossing_start=None, spread_contact=False)
 
     def unitree_clouds(stamp):
         if state['unitree'] == 'missing': return
@@ -85,6 +90,7 @@ def main():
     def send():
         odom = Odometry(); odom.header.frame_id = 'odom'; odom.child_frame_id = 'base_link'
         odom.header.stamp = n.get_clock().now().to_msg(); odom.pose.pose.orientation.w = 1.
+        odom.twist.twist.linear.x = state.get('measured_vx', 0.)
         odom_pub.publish(odom)
         unitree_clouds(n.get_clock().now().to_msg())
         stamp = n.get_clock().now().to_msg()
@@ -103,7 +109,7 @@ def main():
             scan.range_min, scan.range_max = .05, 5.5
             scan.ranges = [math.inf]*201
             if state['corridor']:
-                for i in (30,170):scan.ranges[i] = math.hypot(.3,.25)
+                for i in (100-wall_bin, 100+wall_bin):scan.ranges[i] = wall_range
             if state['obstacle'] is not None:scan.ranges[100] = state['obstacle']
             if state['height_evidence'] is not None:
                 scan.intensities=[math.nan]*201
@@ -119,6 +125,22 @@ def main():
             if state['side_point']:
                 index=round((math.atan2(.3,.55)+1.)/.01)
                 scan.ranges[index]=math.hypot(.55,.3)
+            if state.get('passing_side'):
+                scan.ranges[190] = (half_width + .40) / math.sin(.90)
+            if state['spread_contact']:
+                scan.intensities = [math.nan]*201
+                scan.intensities[100] = .15
+                for index in range(98,103):
+                    scan.ranges[index] = front - .04
+            if state['crossing_start'] is not None:
+                scan.header.stamp = odom.header.stamp
+                scan.intensities = [math.nan]*201
+                y = .90 - .9*(time.monotonic()-state['crossing_start'])
+                for offset in (-.08,-.04,0.,.04,.08):
+                    index = round((math.atan2(y+offset,.86)+1.)/.01)
+                    if 0 <= index < len(scan.ranges):
+                        scan.ranges[index] = math.hypot(.86,y+offset)
+                        scan.intensities[index] = .55
             scan_pub.publish(scan)
         footprint = PolygonStamped();footprint.header.frame_id = 'base_link';footprint.header.stamp = stamp
         footprint.polygon.points = [Point32(x=0., y=0.) for _ in range(4)]
@@ -159,6 +181,44 @@ def main():
     try:
         gate = root/'ros2_ws/src/go2_lio_navigation/scripts/scan_safety_gate.py'
         base = root/'ros2_ws/install/go2_core/lib/go2_core/go2_base'
+        if '--near-monitor-only' in sys.argv:
+            children.append(subprocess.Popen([
+                '/usr/bin/python3', str(gate), '--ros-args', '-p', 'memory_required:=false',
+                '-p', 'lidar_source:=unitree', '-p', 'unitree_near_monitor_only:=true',
+                '--log-level', 'warn'], start_new_session=True))
+            state.update(unitree='near', planned=(.6, 0.))
+            ready()
+            until(lambda: diagnostics and diagnostics[-1]['unitree_near_returns'] > 0)
+            assert diagnostics[-1]['unitree_policy'] == 'monitor_only'
+            assert not diagnostics[-1]['unitree_near_braking']
+            # Hold the same side return while changing only measured gait
+            # and requested steering. Verify the actual guarded command too.
+            state.update(passing_side=True, vx=.90, planned=(.90, 0.))
+            # At rest the point is ahead of the front corner. Once moving,
+            # the preview includes the closest point alongside the body.
+            ahead = max(0., (half_width + .40) / math.tan(.90) - front)
+            rest_limit = .80 + .5 * (math.hypot(.40, ahead) - .35)
+            until(lambda: abs(diagnostics[-1]['soft_caution_target'][0]-rest_limit)<.002)
+            state.update(measured_vx=.60)
+            until(lambda: diagnostics[-1]['soft_caution_target'][0] >= .899 and
+                  diagnostics[-1]['output'][0] >= .895 and samples[-1][1] >= .895)
+            state.update(wz=.30)
+            until(lambda: abs(diagnostics[-1]['soft_caution_target'][0]-.825)<.002)
+            print('PASS 40 cm side clearance permits 0.90 m/s only during straight walking')
+            state.update(passing_side=False, measured_vx=0., vx=.6, wz=0., planned=(.6, 0.))
+            spin(.25)
+            state.update(obstacle=front-.02)
+            stopped('scan_inside_body')
+            state.update(obstacle=None)
+            ready()
+            state.update(unitree='missing')
+            stopped('raw_loss', .32)
+            state.update(unitree='near')
+            ready()
+            state.update(scan_enabled=False)
+            stopped('scan_loss', .35)
+            print('PASS native monitor trial retains body, scan and sensor health stops', results)
+            return
         for args in [
             ['/usr/bin/python3', str(gate), '--ros-args', '-p', 'memory_required:=false',
              '-p', 'unitree_near_required:=true', '--log-level', 'warn'],
@@ -173,18 +233,35 @@ def main():
         spin(.35)
         assert diagnostics[-1]['unitree_braking_scale'] == 1., diagnostics[-1]
         results['unitree_front_return_safe_turn'] = True
-        state['obstacle'] = .30
+        state['obstacle'] = front - .02
         until(lambda: diagnostics and diagnostics[-1]['stop_reason'] == 'occupied_footprint')
         until(lambda: turns and turns[-1][1] == 0.)
         hold_started = time.monotonic()
         state['obstacle'] = None
         until(lambda: diagnostics[-1]['stop_reason'] == 'turn_recovery_wait')
-        state['obstacle'] = .30
+        state['obstacle'] = front - .02
         until(lambda: diagnostics[-1]['stop_reason'] == 'occupied_footprint')
         assert all(yaw == 0. for t, yaw in turns if t >= hold_started), turns[-10:]
         state['obstacle'] = None
         until(lambda: turns and turns[-1][1] > .60)
         results['turn_resumes_after_continuous_clearance'] = True
+        # Both returns are outside the entire pivot circle. An incoming
+        # return vetoes the recovery arc after the static checks have passed.
+        state.update(obstacle=front+.27, height_evidence=.22)
+        spin(.14)
+        state.update(obstacle=front+.15)
+        until(lambda: diagnostics[-1]['stop_reason'] == 'recovery_arc_blocked', .5)
+        until(lambda: turns[-1][1] == 0., .2)
+        held = time.monotonic()
+        for _ in range(3):
+            state.update(obstacle=front+.27)
+            until(lambda: diagnostics[-1]['stop_reason'] == 'turn_recovery_wait', .35)
+            state.update(obstacle=front+.15)
+            until(lambda: diagnostics[-1]['stop_reason'] == 'recovery_arc_blocked', .35)
+        assert all(w == 0. for t,w in turns if t >= held), turns[-16:]
+        state.update(obstacle=None, height_evidence=None)
+        until(lambda: turns[-1][1] > .60, 1.5)
+        results['pivot_rechecks_moving_contact_before_restart'] = True
         state.update(unitree='clear',vx=.6,wz=0.)
         ready()
         # Straight travel in a 50 cm corridor is feasible, while turning the
@@ -199,12 +276,28 @@ def main():
         angular = diagnostics[-1]['output'][1]
         assert abs(angular) < .60, diagnostics[-1]
         from turn_clearance import turn_is_clear, braking_horizon
-        walls = [(math.hypot(.3,.25)*math.cos(a), math.hypot(.3,.25)*math.sin(a))
-                 for a in (-.70,.70)]
-        assert turn_is_clear(walls,0.,0.,angular,.38,.15,
+        walls = [(wall_range*math.cos(a), wall_range*math.sin(a))
+                 for a in (-wall_bin*.01, wall_bin*.01)]
+        assert turn_is_clear(walls,0.,0.,angular,max(front,rear),half_width,
                              braking_horizon(0.,0.,angular,diagnostics[-1]['scan_age']))
         results['narrow_corridor_turn_braking_arc_safe'] = True
         state.update(corridor=False,vx=.6,wz=0.)
+        ready()
+        # Field transition: controller requests a pure turn while the
+        # smoother still carries sub-gait forward velocity. Keep an existing
+        # safe turn only. Never convert a hard contact into a pivot.
+        state.update(side_point=True, vx=0., wz=1.258, planned=(0.,1.258))
+        until(lambda: turns[-1][1] > .5)
+        state.update(vx=.168, wz=1.343)
+        until(lambda: diagnostics[-1].get('pivot_handoff'), 2.)
+        assert diagnostics[-1]['output'][0] == 0. and 0. < diagnostics[-1]['output'][1] <= 1.258
+        state.update(spread_contact=True)
+        until(lambda: samples[-1][1]==0. and turns[-1][1]==0., .25)
+        state.update(spread_contact=False, planned=(0.,-1.258))
+        spin(.25)
+        assert not diagnostics[-1]['pivot_handoff'] and turns[-1][1]==0.
+        results['checked_walk_to_pivot_handoff'] = True
+        state.update(side_point=False,vx=.6,wz=0.,planned=None)
         ready()
         # A smoother transition can retain yaw while translation is still
         # accelerating. Caution scales that low-speed arc below the gait
@@ -229,7 +322,7 @@ def main():
         assert samples[-1][1]==0. and not diagnostics[-1]['startup_allowed'],diagnostics[-1]
         results['stale_or_opposite_intent_stays_stopped'] = True
         assert not any(abs(abs(m.twist.linear.x)-.4)<1.e-6 for m in rejections)
-        state.update(side_point=False,obstacle=.55,planned=(.4,0.))
+        state.update(side_point=False,obstacle=front+.17,planned=(.4,0.))
         spin(.35)
         assert samples[-1][1]==0. and not diagnostics[-1]['startup_allowed'],diagnostics[-1]
         until(lambda: any(abs(m.twist.linear.x-.4)<1.e-6 for m in rejections), .7)
@@ -243,16 +336,18 @@ def main():
         # One shallow safety-limited gait dip must not create a zero pulse.
         # There is still a full checked stopping arc, and no speed is raised.
         began=time.monotonic()
-        state.update(obstacle=.69)
-        until(lambda: diagnostics[-1].get('gait_transition_allowed'),.3)
-        assert 0.<samples[-1][1]<.22,diagnostics[-1]
+        state.update(obstacle=front+.31)
+        # Diagnostics and guarded velocity are independent DDS streams.
+        # Require the matching velocity sample within the same transition.
+        until(lambda: diagnostics[-1].get('gait_transition_allowed') and
+              samples[-1][0] >= began and 0. < samples[-1][1] < .22, .3)
         state.update(vx=.3,obstacle=None)
         spin(.20)
         assert all(v>0. for t,v in samples if t>=began),samples[-20:]
         results['brief_checked_gait_dip_has_no_stop_pulse']=True
         state.update(vx=.24)
         spin(.3)
-        state.update(vx=.24,obstacle=.69)
+        state.update(vx=.24,obstacle=front+.31)
         until(lambda: diagnostics[-1].get('gait_transition_allowed'),.3)
         until(lambda: samples[-1][1]==0.,.25)
         spin(.15)
@@ -266,9 +361,9 @@ def main():
         results['persistent_sub_gait_constraint_still_stops']=True
         state.update(vx=.6,obstacle=None)
         ready();state.update(vx=.24);spin(.3)
-        state.update(vx=.24,obstacle=.69)
+        state.update(vx=.24,obstacle=front+.31)
         until(lambda: diagnostics[-1].get('gait_transition_allowed'),.3)
-        state.update(obstacle=.30)
+        state.update(obstacle=front-.02)
         stopped('hard_contact_interrupts_gait_transition')
         state.update(vx=.6,obstacle=None)
         ready()
@@ -283,6 +378,28 @@ def main():
               diagnostics[-1]['output'][0]==0.,1.)
         results['same_height_incoming_surface_still_stops']=True
         state.update(height_sweep=None,height_evidence=None,vx=.6)
+        ready()
+        spin(.35)
+        began_crossing = state['crossing_start'] = time.monotonic()
+        until(lambda: diagnostics[-1].get('crossing_contact_from_scan_s') is not None, .55)
+        evidence = diagnostics[-1]
+        assert evidence['crossing_points'] >= 3 and evidence['external_closing_speed'] == 0., evidence
+        assert abs(evidence['output'][0]-.6) < 1.e-5, evidence
+        elapsed = time.monotonic()-state['crossing_start']
+        assert .90-.9*elapsed-.08 > .175, elapsed
+        results['crossing_notice_without_extra_speed_cap_s'] = round(elapsed,4)
+        state.update(crossing_start=None)
+        until(lambda: diagnostics[-1].get('crossing_points') == 0, .25)
+        assert min(v for t,v in samples if t >= began_crossing) > .59
+        results['withdrawn_crossing_keeps_cruise'] = True
+        state.update(vx=0.)
+        until(lambda: samples[-1][1] == 0., .20)
+        state.update(spread_contact=True)
+        until(lambda: diagnostics[-1].get('scan_bins_inside_stop_zone') == 5, .25)
+        assert diagnostics[-1]['measured_inside_stop_zone'] == 1
+        assert not diagnostics[-1]['hard_zone_clear']
+        results['contact_evidence_after_upstream_stop'] = True
+        state.update(spread_contact=False,vx=.6)
         ready()
         state['unitree'] = 'near'
         stopped('unitree_raw_near_return_filtered_by_factory')

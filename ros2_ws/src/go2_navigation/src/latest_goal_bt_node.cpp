@@ -15,6 +15,7 @@
 #include "behaviortree_cpp_v3/bt_factory.h"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "nav_msgs/msg/occupancy_grid.hpp"
 #include "tf2_ros/buffer.h"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
 
@@ -38,6 +39,7 @@ public:
     return {BT::InputPort<geometry_msgs::msg::PoseStamped>("input"),
       BT::OutputPort<geometry_msgs::msg::PoseStamped>("output"),
       BT::InputPort<bool>("position_only_approach", false, "Use the travel bearing for position-only arrival"),
+      BT::InputPort<bool>("refresh_bearing", false, "Recompute travel yaw for an already anchored XY"),
       BT::InputPort<std::string>("anchor_frame", "", "Hold clicked point in this continuous frame")};
   }
 
@@ -50,7 +52,11 @@ public:
     std::string anchor;
     getInput("anchor_frame", anchor);
     if (!anchor.empty()) {
-      if (!have_goal_ || goal != original_) {
+      // Refresh only from a goal that has already been fixed in odometry.
+      // A later map correction must never move the original clicked XY.
+      bool refresh = false;
+      getInput("refresh_bearing", refresh);
+      if (!have_goal_ || goal != original_ || (refresh && goal.header.frame_id == anchor)) {
         try {
           // On first use, honour the click timestamp if present; later map
           // corrections cannot move the selected physical point mid-goal.
@@ -104,7 +110,9 @@ public:
 
   static BT::PortsList providedPorts()
   {
-    return {BT::InputPort<Pose>("goal"), BT::OutputPort<nav_msgs::msg::Path>("candidate")};
+    return {BT::InputPort<Pose>("goal"),
+      BT::InputPort<nav_msgs::msg::Path>("remaining"),
+      BT::OutputPort<nav_msgs::msg::Path>("candidate")};
   }
 
   BT::NodeStatus tick() override
@@ -127,7 +135,7 @@ public:
     const double length = std::hypot(dx, dy);
     tf2::Quaternion q;
     tf2::fromMsg(tf.transform.rotation, q);
-    if (!std::isfinite(length) || length < .01 || length > .80 ||
+    if (!std::isfinite(length) || length < .01 || length > 4.0 ||
       age < -.05 || age > .25 || !std::isfinite(q.length2()) || std::abs(q.length2()-1.) > .001)
     {
       return BT::NodeStatus::FAILURE;
@@ -136,6 +144,33 @@ public:
     const double yaw = std::atan2(axis.y(), axis.x());
     const double bearing = std::atan2(dy, dx);
     const double turn = std::remainder(bearing - yaw, 2. * std::acos(-1.));
+    // For a position-only click off the current heading, prefer a checked
+    // pivot and straight segment within the same 4 m validation window.
+    // Leave already aligned longer drives to the lattice planner.
+    if (config().input_ports.count("remaining")) {
+      // Never compare against the already traversed part of a route. A
+      // shortcut is only a proposal: IsPathValid must verify the entire pivot
+      // and translation before it can replace a valid executable path.
+      nav_msgs::msg::Path remaining;
+      if (!getInput("remaining", remaining) || remaining.header.frame_id != goal.header.frame_id ||
+        remaining.poses.size() < 2) {return BT::NodeStatus::FAILURE;}
+      const auto & first = remaining.poses.front().pose.position;
+      if (std::hypot(first.x - start.x, first.y - start.y) > .30) {
+        return BT::NodeStatus::FAILURE;
+      }
+      double distance = 0.;
+      for (size_t i = 1; i < remaining.poses.size(); ++i) {
+        const auto & a = remaining.poses[i-1].pose.position;
+        const auto & b = remaining.poses[i].pose.position;
+        distance += std::hypot(b.x-a.x, b.y-a.y);
+      }
+      // Hysteresis keeps a healthy route stable across successive ticks.
+      if (!std::isfinite(distance) || distance < length + std::max(.30, .20 * length)) {
+        return BT::NodeStatus::FAILURE;
+      }
+    } else if (length > .80 && std::abs(turn) < .10) {
+      return BT::NodeStatus::FAILURE;
+    }
     nav_msgs::msg::Path path;
     path.header = goal.header;
     path.header.stamp = tf.header.stamp;
@@ -191,7 +226,11 @@ public:
       resetChild();
       return BT::NodeStatus::FAILURE;
     }
-    if (request != request_ || goal != goal_) {
+    // The current travel bearing changes slightly even when standing.
+    // Only a new request or a different anchored position resets the search.
+    if (request != request_ || goal.header.frame_id != goal_.header.frame_id ||
+      goal.pose.position != goal_.pose.position)
+    {
       resetChild();
       request_ = request;
       goal_ = goal;
@@ -278,13 +317,13 @@ public:
         const auto & p = pose.pose.position;
         return std::hypot(p.x - goal.pose.position.x, p.y - goal.pose.position.y);
       };
-    if (distance_to_goal(path.poses.front()) <= .85) {
-      bool passed = false;
-      for (const auto & pose : path.poses) {
-        const double d = distance_to_goal(pose);
-        if (passed && d > .40) {return BT::NodeStatus::FAILURE;}
-        passed = passed || d <= .10;
-      }
+    // A two-leg route can also pass the goal on its first leg when
+    // starting farther away. Don't reject real detours before that point.
+    bool passed = false;
+    for (const auto & pose : path.poses) {
+      const double d = distance_to_goal(pose);
+      if (!std::isfinite(d) || (passed && d > .40)) {return BT::NodeStatus::FAILURE;}
+      passed = passed || d <= .10;
     }
     connection.header = path.header;
     connection.poses.push_back(end);
@@ -307,6 +346,171 @@ inline double planningTime()
   return std::chrono::duration<double>(
     std::chrono::steady_clock::now().time_since_epoch()).count();
 }
+
+// A confirmed obstacle may cover the goal even when its centre cell is
+// free. Avoid repeatedly launching two-leg arrival manoeuvres when no
+// orientation fits. This veto cannot authorize a path or clear a map.
+class GoalAreaAvailable : public BT::StatefulActionNode
+{
+  using Grid = nav_msgs::msg::OccupancyGrid;
+  using Pose = geometry_msgs::msg::PoseStamped;
+  struct Evidence
+  {
+    rclcpp::CallbackGroup::SharedPtr group;
+    rclcpp::Subscription<Grid>::SharedPtr sub;
+    Grid grid;
+    Pose blocked_goal;
+    double received = -1.;
+  };
+
+public:
+  GoalAreaAvailable(const std::string & name, const BT::NodeConfiguration & config)
+  : BT::StatefulActionNode(name, config),
+    logger_(config.blackboard->get<rclcpp::Node::SharedPtr>("node")->get_logger())
+  {
+    auto board = config.blackboard;
+    if (!board->get("go2_goal_evidence", evidence_)) {
+      auto node = board->get<rclcpp::Node::SharedPtr>("node");
+      evidence_ = std::make_shared<Evidence>();
+      // Poll the latest complete memory grid from the BT thread. Do not
+      // compete with the navigator executor for subscription callbacks.
+      evidence_->group = node->create_callback_group(
+        rclcpp::CallbackGroupType::MutuallyExclusive, false);
+      rclcpp::SubscriptionOptions opts;
+      opts.callback_group = evidence_->group;
+      evidence_->sub = node->create_subscription<Grid>(
+        "/safety/navigation_global", rclcpp::QoS(1).transient_local(),
+        [](Grid::ConstSharedPtr) {}, opts);
+      board->set("go2_goal_evidence", evidence_);
+    }
+  }
+
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<Pose>("goal"), BT::InputPort<double>("length"),
+      BT::InputPort<double>("width"), BT::InputPort<double>("offset"),
+      BT::InputPort<bool>("check_heading", false, "Check one proposed final footprint"),
+      BT::InputPort<nav_msgs::msg::Path>("arrival_path"),
+      BT::InputPort<bool>("wait_if_blocked", false, "Wait up to one second for confirmed clearance")};
+  }
+
+  BT::NodeStatus onStart() override
+  {
+    deadline_ = planningTime() + 1.;
+    return evaluate();
+  }
+
+  BT::NodeStatus onRunning() override {return evaluate();}
+  void onHalted() override {}
+
+private:
+  BT::NodeStatus evaluate()
+  {
+    Pose goal;
+    bool wake = false;
+    double length, width, offset;
+    if (!getInput("goal", goal) || goal.header.frame_id.empty() ||
+      !getInput("length", length) || !getInput("width", width) ||
+      !getInput("offset", offset) || !getInput("wait_if_blocked", wake))
+    {return BT::NodeStatus::FAILURE;}
+    bool check_heading = false;
+    getInput("check_heading", check_heading);
+    if (config().input_ports.count("arrival_path")) {
+      nav_msgs::msg::Path path;
+      if (!check_heading || !getInput("arrival_path", path) || path.poses.empty() ||
+        path.header.frame_id != goal.header.frame_id) {return BT::NodeStatus::FAILURE;}
+      goal.pose = path.poses.back().pose;
+    }
+    auto & e = *evidence_;
+    if (wake && e.blocked_goal != goal) {return BT::NodeStatus::FAILURE;}
+    rclcpp::MessageInfo info;
+    const double now = planningTime();
+    if (e.sub->take(e.grid, info)) {e.received = now;}
+    const bool fresh = e.received >= 0. && now - e.received <= .75 &&
+      e.grid.header.frame_id == goal.header.frame_id;
+    if (check_heading) {
+      // A post wholly inside the final rectangle can miss a perimeter
+      // check. A veto here rejects this candidate alone, never the click.
+      // Missing evidence cannot approve travel: Nav2 still validates it.
+      return fresh && blocked(e.grid, goal, length, width, 0., true) ?
+             BT::NodeStatus::FAILURE : BT::NodeStatus::SUCCESS;
+    }
+    // Handle this wait locally. Cancelling Nav2's asynchronous Wait action
+    // on an early clearance can stall the BT waiting for its action result.
+    if (wake && now >= deadline_) {return BT::NodeStatus::SUCCESS;}
+    if (fresh && blocked(e.grid, goal, length, width, offset)) {
+      // The desktop reads this node's /rosout message during bounded
+      // retries. Refresh it once per attempt, not on every waiting tick.
+      if (!wake) {
+        RCLCPP_WARN(logger_,
+          "Goal area blocked: no free body orientation at (%.3f, %.3f) in confirmed grid",
+          goal.pose.position.x, goal.pose.position.y);
+      }
+      e.blocked_goal = goal;
+      return wake ? BT::NodeStatus::RUNNING : BT::NodeStatus::FAILURE;
+    }
+    if (wake && !fresh) {return BT::NodeStatus::RUNNING;}
+    e.blocked_goal = Pose{};
+    return BT::NodeStatus::SUCCESS;
+  }
+
+  static bool blocked(const Grid & grid, const Pose & goal, double l, double w, double offset,
+    bool check_heading = false)
+  {
+    const auto & m = grid.info;
+    const auto & o = m.origin.position;
+    const auto & q = m.origin.orientation;
+    const auto & p = goal.pose.position;
+    const double r = m.resolution;
+    if (!(r >= .01 && r <= .2 && l > 0. && w > 0. && offset >= 0.) ||
+      !std::isfinite(p.x + p.y + o.x + o.y + l + w + offset) ||
+      q.x != 0. || q.y != 0. || q.z != 0. || q.w != 1. ||
+      grid.data.size() != static_cast<size_t>(m.width) * m.height) {return false;}
+    const double x = (p.x - o.x) / r, y = (p.y - o.y) / r;
+    if (!(x >= 0. && x < m.width && y >= 0. && y < m.height)) {return false;}
+    // Shrink each tested rectangle by the maximum possible endpoint
+    // shift, within-cell error and corner travel between heading samples.
+    // Each witness cell then rules out an entire interval, not just its centre.
+    constexpr int bins = 72;
+    const double radius = std::hypot(l, w);
+    const double step = std::acos(-1.) / bins;
+    const double margin = offset + r * std::sqrt(.5) + radius * step * .5;
+    if (margin >= std::min(l, w)) {return false;}
+    const int n = static_cast<int>(std::ceil(radius / r));
+    std::vector<std::pair<double, double>> hits;
+    for (int j = std::max(0, int(y) - n); j <= std::min(int(m.height)-1, int(y)+n); ++j) {
+      for (int i = std::max(0, int(x) - n); i <= std::min(int(m.width)-1, int(x)+n); ++i) {
+        if (grid.data[size_t(j) * m.width + i] == 100) {
+          hits.emplace_back((i + .5 - x) * r, (j + .5 - y) * r);
+        }
+      }
+    }
+    if (check_heading) {
+      tf2::Quaternion rotation;
+      tf2::fromMsg(goal.pose.orientation, rotation);
+      if (!std::isfinite(rotation.length2()) || std::abs(rotation.length2() - 1.) > .001) {
+        return true;
+      }
+      const auto forward = tf2::quatRotate(rotation, tf2::Vector3(1., 0., 0.));
+      const double c = forward.x(), s = forward.y();
+      return std::any_of(hits.begin(), hits.end(), [&](const auto & h) {
+          return std::abs(c*h.first + s*h.second) <= l &&
+                 std::abs(c*h.second - s*h.first) <= w;
+        });
+    }
+    for (int i = 0; i < bins; ++i) {
+      const double c = std::cos(step*i), s = std::sin(step*i);
+      if (std::none_of(hits.begin(), hits.end(), [&](const auto & h) {
+          return std::abs(c*h.first + s*h.second) < l - margin &&
+                 std::abs(c*h.second - s*h.first) < w - margin;
+        })) {return false;}
+    }
+    return true;
+  }
+  rclcpp::Logger logger_;
+  double deadline_ = 0.;
+  std::shared_ptr<Evidence> evidence_;
+};
 
 // Commit a successful candidate and its requested goal together. Nav2 clears
 // its path output on an aborted/cancelled planner action; that intermediate
@@ -437,6 +641,7 @@ public:
 
 BT_REGISTER_NODES(factory)
 {
+  factory.registerNodeType<go2_navigation::GoalAreaAvailable>("GoalAreaAvailable");
   factory.registerNodeType<go2_navigation::ShortArrivalPath>("ShortArrivalPath");
   factory.registerNodeType<go2_navigation::RetryArrivalHeading>("RetryArrivalHeading");
   factory.registerNodeType<go2_navigation::ConnectLatticeGoal>("ConnectLatticeGoal");

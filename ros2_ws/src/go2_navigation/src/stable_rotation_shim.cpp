@@ -368,27 +368,52 @@ public:
           const MotionLimits desired{vx, wz};
           const auto ramp = short_arc_preference(vx, wz, last_walking_speed_,
             last_angular_vel_, now - last_walking_time_, execution_.minimum_translation);
-          // Interpolating changes curvature. Validate the entire new arc and
-          // fall back to the original candidate if the ramp would not fit.
-          for (const auto & arc : {ramp, desired}) {
-            if (arc.linear < execution_.minimum_translation) {continue;}
+          // A post just beyond the current braking arc can stop the next
+          // command. Try slightly more steering on the path side at the
+          // same speed first. Limit the extra bend to 6 cm at the sample.
+          const double extra = std::min(.24, .12 * vx / (sample_distance * sample_distance));
+          const auto bend = [&](double delta) {
+              return MotionLimits{vx, std::copysign(
+                std::min(limits.angular, std::abs(wz) + delta), wz)};
+            };
+          const bool steering = std::abs(shortest_error) > .05;
+          const auto gentle = steering ? bend(extra * .5) : desired;
+          const auto wider = steering ? bend(extra) : desired;
+          std::optional<MotionLimits> chosen;
+          MotionLimits previous{-1., 0.};
+          for (const auto & arc : {ramp, desired, gentle, wider}) {
+            if (arc.linear < execution_.minimum_translation ||
+              (arc.linear == previous.linear && arc.angular == previous.angular)) {continue;}
+            previous = arc;
             const double horizon = std::min(simulate_ahead_time_, sample_distance / arc.linear);
-            if (!execution_.allows(arc.linear, 0., arc.angular) ||
+            double cost = 0.;
+            if (!execution_.allows(arc.linear, 0., arc.angular, &cost) ||
               !execution_arc_clear(obstacles_, arc.linear, 0., arc.angular,
                 footprint.first, footprint.second, horizon) ||
+              !execution_.native_clear(arc.linear, 0., arc.angular, horizon) ||
               !walking_arc_clear(pose, arc.linear, arc.angular, horizon))
+            {continue;}
+            // Extra steering is only for a clear passage. Retain a legal
+            // original arc if the space does not allow the soft reserve.
+            const bool original = arc.angular == ramp.angular || arc.angular == desired.angular;
+            if (original && !chosen) {chosen = arc;}
+            if (cost <= 0. && execution_.native_clear(arc.linear, 0., arc.angular, horizon, .025) &&
+              execution_arc_clear(obstacles_, arc.linear, 0., arc.angular,
+                footprint.first, footprint.second + .025, horizon))
             {
-              if (ramp.linear == vx && ramp.angular == wz) {break;}
-              continue;
+              chosen = arc;
+              break;
             }
+          }
+          if (chosen) {
             geometry_msgs::msg::TwistStamped command;
             command.header = pose.header;
-            command.twist.linear.x = arc.linear;
-            command.twist.angular.z = arc.angular;
+            command.twist.linear.x = chosen->linear;
+            command.twist.angular.z = chosen->angular;
             in_rotation_ = false;
             path_turn_.reset();
             path_updated_ = false;
-            last_angular_vel_ = arc.angular;
+            last_angular_vel_ = chosen->angular;
             publish_diagnostic("detour_entry", command, 0.0);
             return command;
           }
@@ -476,13 +501,16 @@ public:
       const auto continuous = tracking_preference(
         command.twist.linear.x,command.twist.angular.z,last_walking_speed_,last_angular_vel_,
         current_time.seconds()-last_walking_time_,execution_.minimum_translation);
+      double ramp_cost = 0., selected_cost = 0.;
       if ((std::abs(continuous.linear-command.twist.linear.x)>1.e-5 ||
         std::abs(continuous.angular-command.twist.angular.z)>1.e-5) &&
         continuous.linear >= execution_.minimum_translation &&
         continuous.linear <= approach_speed_limit(goal_distance,pose_tolerance.position.x,
           approach_distance_,approach_speed_,limits.linear) &&
         std::abs(continuous.angular) <= limits.angular &&
-        execution_.allows(continuous.linear,0.,continuous.angular) &&
+        execution_.allows(continuous.linear,0.,continuous.angular,&ramp_cost) &&
+        (ramp_cost <= 0. || (execution_.allows(command.twist.linear.x,0.,
+          command.twist.angular.z,&selected_cost) && ramp_cost <= selected_cost)) &&
         walking_arc_clear(pose,continuous.linear,continuous.angular,
           std::min(simulate_ahead_time_,goal_distance/continuous.linear)))
       {
@@ -628,8 +656,7 @@ private:
                execution_.allows(speed, 0., yaw_rate) &&
                execution_arc_clear(obstacles_, speed, 0., yaw_rate,
                  execution_.half_length, execution_.half_width, duration) &&
-               execution_arc_clear(execution_.native,speed,0.,yaw_rate,
-                 execution_.half_length+.01,execution_.half_width+.01,duration) &&
+               execution_.native_clear(speed,0.,yaw_rate,duration) &&
                walking_arc_clear(pose, speed, yaw_rate, duration);
       };
     const auto command = [&](double speed, double yaw_rate) {
@@ -660,7 +687,9 @@ private:
     // Prefer the existing forward adjustment. If it cannot open a pivot,
     // permit one bounded straight retreat only into measured rear space.
     for (const double speed : {gait,-gait}) {
-      for (const double distance : {.12, .20, .28, .40, .60, .80}) {
+      // A short pocket between front and rear corners can be missed by an
+      // 8 cm step. Keep the long retreat options behind the same visibility check.
+      for (const double distance : {.12, .13, .10, .15, .17, .20, .24, .28, .40, .60, .80}) {
         if (speed > 0. && distance > .28) {continue;}
         const double duration = distance / std::abs(speed);
         for (const double yaw_rate : {0., direction * .45, direction * .65, -direction * .45}) {
@@ -697,9 +726,9 @@ private:
             native_end.push_back({c*x+s*y,-s*x+c*y});
           }
           if (!execution_arc_clear(native_end,0.,0.,remaining_turn,
-              execution_.half_length+.01,execution_.half_width+.01,1.)) {continue;}
-          if (!execution_arc_clear(at_end,0.,0.,remaining_turn,
-              execution_.half_length+.03,execution_.half_width+.03,1.)) {continue;}
+              execution_.native_length(),execution_.native_width(),1.)) {continue;}
+          if (!reposition_pivot_clear(at_end, remaining_turn,
+              execution_.half_length, execution_.half_width)) {continue;}
           if (execution_.near_guard_half_width>0. && std::isfinite(execution_arc_contact_time(
               raw_end,0.,0.,remaining_turn,
               (execution_.near_guard_end-execution_.near_guard_start)*.5+.03,
@@ -756,7 +785,7 @@ private:
       return (v>=0. || context.reverse_observed(std::abs(v)*t)) &&
         context.allows(v,0.,w) &&
         execution_arc_clear(context.points,v,0.,w,context.half_length+.01,context.half_width+.01,t) &&
-        execution_arc_clear(context.native,v,0.,w,context.half_length+.02,context.half_width+.02,t) &&
+        context.native_clear(v,0.,w,t,.01) &&
         (context.near_guard_half_width<=0. || !std::isfinite(execution_arc_contact_time(
           context.raw,v,0.,w,(context.near_guard_end-context.near_guard_start)*.5,
           context.near_guard_half_width,t,(context.near_guard_start+context.near_guard_end)*.5,true))) &&
@@ -764,8 +793,7 @@ private:
     };
     const auto finish=[&](const RecoveryPose & relative,double remaining) {
       auto context=recovery_context(relative);
-      context.half_length+=.03;context.half_width+=.03;
-      return context.pivot_clear(remaining) && walking_arc_clear(world_pose(relative),0.,remaining,1.);
+      return context.pivot_clear(remaining,.03) && walking_arc_clear(world_pose(relative),0.,remaining,1.);
     };
     return search_turn_recovery(turn,edge,finish);
   }
@@ -809,7 +837,7 @@ private:
       if ((vx<0. && !execution_.reverse_observed(std::abs(vx)*remaining)) ||
         !execution_.allows(vx,0.,wz) ||
         !execution_arc_clear(obstacles_,vx,0.,wz,execution_.half_length,execution_.half_width,remaining) ||
-        !execution_arc_clear(execution_.native,vx,0.,wz,execution_.half_length+.01,execution_.half_width+.01,remaining) ||
+        !execution_.native_clear(vx,0.,wz,remaining) ||
         (execution_.near_guard_half_width>0. && std::isfinite(execution_arc_contact_time(
           execution_.raw,vx,0.,wz,(execution_.near_guard_end-execution_.near_guard_start)*.5,
           execution_.near_guard_half_width,remaining,

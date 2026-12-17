@@ -63,6 +63,7 @@ if [[ -n "${GO2_NAV_BUILD_BASE:-}" ]]; then
   perception_native_build="${GO2_NAV_BUILD_BASE}/go2_perception"
 fi
 run_check native_ground "${perception_native_build}/test_ground_plane"
+run_check near_monitor_gate env ROS_DOMAIN_ID=86 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_dynamic_safety_ros.py --near-monitor-only
 run_check dynamic_safety env ROS_DOMAIN_ID=86 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_dynamic_safety_ros.py
 run_check lio_recovery env ROS_DOMAIN_ID=85 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_lio_bridge_freshness.py
 run_check base_feedback env ROS_DOMAIN_ID=86 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_base_feedback_ros.py
@@ -70,6 +71,7 @@ run_check fault_retry env ROS_DOMAIN_ID=91 /usr/bin/python3 ros2_ws/src/go2_lio_
 run_check scan_configuration env ROS_DOMAIN_ID=87 /usr/bin/python3 ros2_ws/src/go2_perception/test/check_scan_configuration_ros.py
 run_check scan_alignment env ROS_DOMAIN_ID=89 /usr/bin/python3 ros2_ws/src/go2_perception/test/check_scan_alignment_ros.py
 run_check low_return_confirmation env ROS_DOMAIN_ID=84 /usr/bin/python3 ros2_ws/src/go2_perception/test/check_low_return_confirmation_ros.py
+run_check near_monitor_launch env ROS_DOMAIN_ID=94 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_unitree_navigation_ros.py --near-monitor-only
 run_check unitree_navigation env ROS_DOMAIN_ID=94 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_unitree_navigation_ros.py
 run_check turn_loop env ROS_DOMAIN_ID=82 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_loop_closure_integration.py --turn
 run_check driving_display env ROS_DOMAIN_ID=95 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_driving_display_ros.py
@@ -87,6 +89,7 @@ run_check obstacle_pipeline env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go
 run_check obstacle_pipeline_standalone env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --current-scan-layer --standalone
 run_check near_goal_cluster env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --near-goal-cluster --current-scan-layer
 run_check arrival_heading env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --arrival-heading --current-scan-layer
+run_check open_goal env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --open-goal --current-scan-layer
 run_check occupied_goal env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --occupied-goal --current-scan-layer
 run_check dynamic_detour env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --dynamic-detour --current-scan-layer
 run_check position_arrival env ROS_DOMAIN_ID=83 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_obstacle_pipeline.py --stable-arrival --standalone
@@ -97,6 +100,7 @@ run_check rear_goals env ROS_DOMAIN_ID=88 /usr/bin/python3 ros2_ws/src/go2_lio_n
 run_check rear_goals_standalone env ROS_DOMAIN_ID=88 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_return_navigation_ros.py --standalone
 run_check recovery_turn env ROS_DOMAIN_ID=88 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_return_navigation_ros.py --standalone --recovery-turn
 run_check navigation_fluency env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py
+run_check crossing_steering env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --crossing-steering
 run_check smooth_caution env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --smooth-caution
 run_check local_trap env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --local-trap
 run_check observed_rear env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --observed-rear
@@ -104,6 +108,7 @@ run_check multistage_turn env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_
 run_check no_memory_fluency env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --no-memory
 run_check no_memory_turn env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --no-memory --multistage-turn
 run_check corridor_fluency env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --corridor-fluency
+run_check unitree_pole env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --unitree-pole
 run_check turn_continuity env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --turn-continuity
 run_check smoother_transitions env ROS_DOMAIN_ID=96 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_smoother_transitions_ros.py
 if [[ -n "${audit_selected_checks}" ]]; then

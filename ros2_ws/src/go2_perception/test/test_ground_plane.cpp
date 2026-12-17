@@ -111,10 +111,10 @@ namespace
 using History = pointcloud_to_laserscan::FrontLowReturnHistory;
 using Hits = std::vector<History::Point>;
 Hits persistent(History & gate, Hits hits, double stamp, bool valid = true,
-  double dx = 0., double age = .06)
+  double dx = 0., double age = .06, const Points & samples = {})
 {
   gate.filter(hits, GroundPlane{Eigen::Vector3d::UnitZ(), .32, true},
-    .10, stamp, Eigen::Matrix3d::Identity(), {dx, 0., 0.}, valid, age);
+    .10, stamp, Eigen::Matrix3d::Identity(), {dx, 0., 0.}, valid, age, samples);
   return hits;
 }
 }
@@ -133,6 +133,72 @@ TEST(FrontLowReturnHistory, IntermittentClustersAndDuplicatesCannotBecomeLasting
   EXPECT_EQ(persistent(gate, group, 5.13), group);
 }
 
+TEST(FrontLowReturnHistory, AlternatingSurfaceCannotValidateItselfAcrossOneMiss)
+{
+  History gate;
+  const Hits patch{{.44f, 0.f, -.205f}, {.60f, 0.f, -.209f}, {.62f, 0.f, -.19f},
+    {.58f, -.31f, -.195f}};
+  Points lower;
+  for (const auto & p : patch) {
+    for (double dy : {-.02, 0., .02}) {lower.emplace_back(p[0], p[1] + dy, -.28);}
+  }
+  for (int i = 0; i < 30; ++i) {
+    const bool low = i % 3 == 0;
+    EXPECT_TRUE(persistent(gate, low ? Hits{} : patch, i * .065, true,
+      0., .06, low ? lower : Points{}).empty());
+  }
+  EXPECT_EQ(persistent(gate, patch, 30 * .065, true, 0., .06, lower), patch);
+}
+
+TEST(FrontLowReturnHistory, DetachedEchoAndUpperEdgeOfBurstDoNotValidateThePatch)
+{
+  History gate;
+  const Points lower{{.60, -.14, -.28}, {.60, -.12, -.27}, {.60, -.10, -.28}};
+  const Hits patch{{.60f, -.11f, -.211f}, {.61f, -.12f, -.19f}, {.60f, -.13f, -.174f}};
+  const Hits high{{.60f, -.15f, .055f}};
+  Hits both = patch;
+  both.push_back(high.front());
+  for (int i = 0; i < 4; ++i) {
+    const double t = 1. + i * .195;
+    EXPECT_EQ(persistent(gate, both, t, true, 0., .06, lower), high);
+    EXPECT_TRUE(persistent(gate, patch, t + .065).empty());
+    EXPECT_TRUE(persistent(gate, {}, t + .13).empty());
+  }
+  EXPECT_EQ(persistent(gate, both, 2., true, 0., .06, lower), high);
+  EXPECT_EQ(persistent(gate, both, 2.065), high);
+  EXPECT_EQ(persistent(gate, both, 2.13), both);
+  const Hits post{{.60f, -.11f, -.211f}, {.60f, -.11f, -.14f}, high.front()};
+  EXPECT_EQ(persistent(gate, post, 3., true, 0., .06, lower), post);
+}
+
+TEST(FrontLowReturnHistory, LowerSurfaceUsesOdometryAndPreservesRealObstacles)
+{
+  History gate;
+  const Points lower{{.49, -.02, -.29}, {.49, 0., -.28}, {.49, .02, -.27}};
+  persistent(gate, {}, 1., true, 0., .06, lower);
+  EXPECT_TRUE(persistent(gate, {{.41f, 0.f, -.19f}}, 1.065, true, .08).empty());
+  EXPECT_TRUE(persistent(gate, {{.39f, 0.f, -.19f}}, 1.13, true, .10).empty());
+  const Hits stable{{.37f, 0.f, -.19f}};
+  EXPECT_EQ(persistent(gate, stable, 1.195, true, .12), stable);
+  const Hits real{{.49f, 0.f, -.215f}, {.50f, 0.f, -.15f}, {.49f, .22f, -.21f}};
+  EXPECT_EQ(persistent(gate, real, 2., true, 0., .06, lower), real);
+  const Hits near{{.49f, 0.f, -.215f}};
+  EXPECT_EQ(persistent(gate, near, 2.065, false, 0., .06, lower), near);
+  EXPECT_EQ(persistent(gate, near, 2.13), near);
+}
+
+TEST(FrontLowReturnHistory, RestartDuringBurstAndFlatFloorBesideRealObstacle)
+{
+  History gate;
+  const Hits near{{.45f, 0.f, -.19f}};
+  const Points raised{{.57, -.02, -.27}, {.57, 0., -.27}, {.57, .02, -.27}};
+  EXPECT_TRUE(persistent(gate, near, 1., true, 0., .06, raised).empty());
+  EXPECT_TRUE(persistent(gate, near, 1.065).empty());
+  EXPECT_EQ(persistent(gate, near, 1.13), near);
+  const Points flat{{.45, -.02, -.32}, {.45, 0., -.32}, {.45, .02, -.32}};
+  EXPECT_EQ(persistent(gate, near, 2., true, 0., .06, flat), near);
+}
+
 TEST(FrontLowReturnHistory, PersistentLowObjectSurvivesOneMissAndMovingSensor)
 {
   History gate;
@@ -142,6 +208,24 @@ TEST(FrontLowReturnHistory, PersistentLowObjectSurvivesOneMissAndMovingSensor)
   const Hits current{{.61f, 0.f, -.215f}};
   EXPECT_EQ(persistent(gate, current, 1.198, true, .15), current);
   EXPECT_TRUE(persistent(gate, {}, 1.264, true, .20).empty());
+}
+
+TEST(FrontLowReturnHistory, IsolatedHighSpeckNeedsDenseFloorAndAnIndependentRepeat)
+{
+  History gate;
+  Points floor;
+  for (double x : {.415, .435, .455}) {
+    for (double y : {-.02, 0., .02}) {floor.emplace_back(x, y, -.32);}
+  }
+  const Hits speck{{.435f, 0.f, -.158f}};
+  EXPECT_TRUE(persistent(gate, speck, 1., true, 0., .06, floor).empty());
+  EXPECT_EQ(persistent(gate, speck, 1.065, true, 0., .06, floor), speck);
+  const Hits pole{speck.front(), {.435f, 0.f, -.08f}};
+  EXPECT_EQ(persistent(gate, pole, 2., true, 0., .06, floor), pole);
+  const Hits tall{{.435f, 0.f, -.11f}};
+  EXPECT_EQ(persistent(gate, tall, 3., true, 0., .06, floor), tall);
+  EXPECT_EQ(persistent(gate, speck, 4., true, 0., .06, Points(30, floor[0])), speck);
+  EXPECT_EQ(persistent(gate, speck, 5., false, 0., .06, floor), speck);
 }
 
 TEST(FrontLowReturnHistory, KeepsNearBodySidesTallObjectFeetAndDistantPoints)

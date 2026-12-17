@@ -16,6 +16,102 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+class CrossingTests(unittest.TestCase):
+    def setUp(self):
+        self.guard = module.ClosingApproach(.38)
+
+    def observe(self, i, y, x=.86, pose=(0.,0.,0.), height=.55, extra=()):
+        world = [(x,y+offset) for offset in (-.08,-.04,0.,.04,.08)] + list(extra)
+        px,py,yaw = pose or (0.,0.,0.)
+        c,s = math.cos(yaw),math.sin(yaw)
+        points = [(c*(wx-px)+s*(wy-py),-s*(wx-px)+c*(wy-py)) for wx,wy in world]
+        self.guard.observe(points, 10.+i/15, ego_pose=pose,
+                           point_heights=[height]*len(points))
+
+    def test_crossing_is_advisory_until_actual_returns_enter_path(self):
+        for side in (-1.,1.):
+            for i in range(3):
+                self.observe(i,side*(.70-.06*i))
+                if i<2:
+                    self.assertFalse(self.guard.crossing.points)
+            self.assertGreater(min(abs(y) for x,y in self.guard.points),.49)
+            self.assertEqual(self.guard.closing,0.)
+            now = 10.+2/15
+            self.assertEqual(self.guard.scale(.6,now,path_half_width=.175),1.)
+            self.assertEqual(self.guard.braking_scale(.6,0.,0.,now,.38,.175),1.)
+            self.assertTrue(math.isfinite(self.guard.crossing.contact(.6,0.,0.,.38,.175,.9)))
+            motion = self.guard.crossing.world_motion
+            np.testing.assert_allclose(motion[:,3], -.9*side, atol=1.e-5)
+
+    def test_static_surface_under_ego_translation_and_turn_does_not_cross(self):
+        for i in range(7):
+            self.observe(i,.75,pose=(.03*i,.01*i,.06*i))
+            self.assertFalse(self.guard.crossing.points)
+        for i in range(3):
+            self.observe(i,.70-.06*i,pose=(.025*i,.01*i,.02*i))
+        self.assertTrue(self.guard.crossing.points)
+        np.testing.assert_allclose(self.guard.crossing.world_motion[:,0],.86,atol=1.e-5)
+        np.testing.assert_allclose(self.guard.crossing.world_motion[:,3],-.9,atol=1.e-5)
+
+    def test_crossing_keeps_original_approach_curve_including_near_obstacles(self):
+        for i in range(14):
+            self.observe(i,.90-.06*i)
+            baseline = module.ClosingApproach(.38)
+            baseline.observe(self.guard.points,10.+i/15)
+            now = 10.+i/15+.06
+            scale = self.guard.scale(.6,now,path_half_width=.175)
+            self.assertEqual(scale,baseline.scale(.6,now,path_half_width=.175))
+            if i < 11:
+                self.assertEqual(scale,1.)
+            else:
+                self.assertLess(scale,1.)
+
+    def test_moving_away_parallel_and_time_separated_objects_do_not_slow(self):
+        for i in range(3):
+            self.observe(i,.46+.06*i)
+        self.assertFalse(self.guard.crossing.points)
+        for i in range(3):
+            self.observe(i,.60,x=.75+.05*i)
+        self.assertFalse(self.guard.crossing.points)
+        for i in range(3):
+            self.observe(i,.50-.12*i,x=.90)
+        self.assertTrue(self.guard.crossing.points)
+        self.assertEqual(self.guard.scale(.6,10.15,path_half_width=.175),1.)
+
+    def test_ambiguous_matches_and_different_height_layers_cannot_vote(self):
+        for i in range(3):
+            self.observe(i,.70-.06*i,height=.25+.13*i)
+        self.assertFalse(self.guard.crossing.points)
+        for i in range(3):
+            self.observe(i,.70-.06*i,height=math.nan)
+        self.assertFalse(self.guard.crossing.points)
+        for i in range(3):
+            self.observe(i,.70-.06*i,extra=[(.99,.70-.06*i+y) for y in (-.08,0.,.08)])
+        self.assertFalse(self.guard.crossing.points)
+
+    def test_history_resets_on_loss_gap_replay_or_pose_jump(self):
+        for i, pose in ((3,None),(6,(0.,0.,0.)),(2,(0.,0.,0.)),(3,(.3,0.,0.))):
+            for j in range(3):
+                self.observe(j,.70-.06*j)
+            self.assertTrue(self.guard.crossing.points)
+            self.observe(i,.52,pose=pose)
+            self.assertFalse(self.guard.crossing.points)
+        self.guard.observe([],10.5,ego_pose=(0.,0.,0.),point_heights=[])
+        self.assertFalse(self.guard.crossing.segments)
+        self.assertEqual(self.guard.scale(.6,10.5,path_half_width=.175),1.)
+
+    def test_prediction_respects_curvature_and_slower_contact(self):
+        for i in range(3):
+            self.observe(i,.85-.06*i,x=.76)
+        crossing = self.guard.crossing
+        self.assertTrue(math.isfinite(crossing.contact(.6,0.,.65,.38,.175,.90)))
+        self.assertTrue(math.isinf(crossing.contact(.6,0.,-1.2,.38,.175,.90)))
+        # During a pivot the nose can meet an object previously off the arc.
+        for i in range(3):
+            self.observe(i,.77-.06*i,x=.34)
+        self.assertTrue(math.isfinite(crossing.contact(0.,0.,1.2,.38,.175,.90)))
+
+
 class ReactiveSafetyTests(unittest.TestCase):
     def test_checked_alternate_keeps_requested_curve_without_amplification(self):
         for sign in (-1.,1.):
@@ -129,6 +225,20 @@ class ReactiveSafetyTests(unittest.TestCase):
         near=[(x*.3,y*.3) for x,y in points]
         self.assertTrue(module.reverse_space_observed(near,.38,.175,.15))
         self.assertFalse(module.reverse_space_observed(near,.38,.175,.8))
+
+    def test_scan_contact_trace_reports_original_index_and_preserves_scale(self):
+        guard = module.ClosingApproach(.30)
+        guard.observe([(4., 0.), (.35, .24), (.76, 0.), (.61, .08)], 10.,
+                      point_heights=[.55, .36, .21, .162])
+        trace = []
+        scale = guard.scale(.4, 10.1, path_half_width=.175, first_hit=trace)
+        self.assertEqual(scale, guard.scale(.4, 10.1, path_half_width=.175))
+        self.assertTrue(0. < scale < 1.)
+        self.assertEqual(trace[0][0], 3)
+        self.assertAlmostEqual(trace[0][1], scale*guard.horizon + .30)
+        trace.clear()
+        self.assertEqual(guard.scale(.1, 10.1, path_half_width=.175, first_hit=trace), 1.)
+        self.assertFalse(trace)
 
     def test_different_height_static_returns_do_not_become_an_incoming_face(self):
         guard=module.ClosingApproach()
@@ -364,6 +474,20 @@ class ReactiveSafetyTests(unittest.TestCase):
                     points, 0., 0., yaw, .38, .175), rate)
                 self.assertAlmostEqual(module.anticipated_clearance_limits(
                     points, .38, .175, 0., 0., yaw, True)[1], rate)
+
+    def test_straight_pass_only_relaxes_soft_linear_limit_for_clear_sides(self):
+        limits = module.anticipated_clearance_limits
+        for sign in (-1., 1.):
+            side = [(.20, sign*.575)]
+            linear, yaw = limits(side, .30, .175, .5, 0., 0.)
+            self.assertAlmostEqual(linear, .90)
+            self.assertAlmostEqual(limits(side, .30, .175, .5, 0., 0.,
+                                          allow_straight_pass=False)[0], .825)
+            self.assertAlmostEqual(limits([(.20, sign*.475)], .30, .175, .5, 0., 0.)[0], .80)
+            self.assertEqual(yaw, limits(side, .30, .175, 0., 0., 0.)[1])
+            self.assertLessEqual(limits(side, .30, .175, .5, 0., sign*.4)[0], .825001)
+            self.assertAlmostEqual(limits([(.20, sign*.375)], .30, .175, .5, 0., 0.)[0], .56)
+            self.assertAlmostEqual(limits(side + [(.65, 0.)], .30, .175, .5, 0., 0.)[0], .40)
 
     def test_soft_caution_preserves_previous_close_limits_without_amplifying_slow_commands(self):
         for gap,speed in ((.05,.40),(.10,.40),(.15,.48),(.20,.56),(.25,.64),(.30,.72),(.35,.80)):

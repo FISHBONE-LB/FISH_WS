@@ -317,6 +317,25 @@ TEST(MotionGeometry, SoftCautionPreservesCloseLimitsAndExtendsOpenCruise)
   }
 }
 
+TEST(MotionGeometry, StraightPassReleasesOnlyForwardCautionForDistantSides)
+{
+  using go2_navigation::anticipated_clearance_limits;
+  for (const double sign : {-1., 1.}) {
+    const std::vector<ObstaclePoint> side{{.20, sign*.575}};
+    const auto pass = anticipated_clearance_limits(side, .30, .175, .5, 0., 0.);
+    const auto stopped = anticipated_clearance_limits(side, .30, .175, 0., 0., 0.);
+    EXPECT_NEAR(pass.linear, .90, 1.e-9);
+    EXPECT_NEAR(stopped.linear, .825, 1.e-9);
+    EXPECT_DOUBLE_EQ(pass.angular, stopped.angular);
+    EXPECT_NEAR(anticipated_clearance_limits(side, .30, .175, .5, 0., sign*.4).linear,
+      .825, .025);
+    EXPECT_NEAR(anticipated_clearance_limits({{.2, sign*.375}}, .30, .175, .5, 0., 0.).linear,
+      .56, 1.e-9);
+    EXPECT_NEAR(anticipated_clearance_limits({side[0], {.65, 0.}}, .30, .175, .5, 0., 0.).linear,
+      .4, 1.e-9);
+  }
+}
+
 TEST(MotionGeometry, CautionPreviewsEntryAndSlewsOnlyWhileFeedbackIsFresh)
 {
   using namespace go2_navigation;

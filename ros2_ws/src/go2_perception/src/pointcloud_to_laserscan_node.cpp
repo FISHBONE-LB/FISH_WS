@@ -160,8 +160,16 @@ PointCloudToLaserScanNode::PointCloudToLaserScanNode(const rclcpp::NodeOptions &
     throw std::invalid_argument("A pose-referenced scan requires a nonempty target_frame");
   }
   if(!pose_topic.empty()) {
+    if (confirm_low_returns_) {
+      observation_timer_ = create_wall_timer(std::chrono::milliseconds(12),
+        [this]() {finishPending();});
+      observation_timer_->cancel();
+    }
     ground_pose_sub_=create_subscription<nav_msgs::msg::Odometry>(pose_topic,rclcpp::SensorDataQoS(),
       [this](nav_msgs::msg::Odometry::ConstSharedPtr pose) {
+        if (pending_observation_ && pose->header.stamp == pending_observation_->header.stamp) {
+          finishPending(pose.get());
+        }
         ground_poses_.push_back(pose);
         while(ground_poses_.size()>16)ground_poses_.pop_front();
       });
@@ -187,6 +195,98 @@ PointCloudToLaserScanNode::PointCloudToLaserScanNode(const rclcpp::NodeOptions &
     message_filter_->setTolerance(rclcpp::Duration::from_seconds(tolerance_));
   } else {  // otherwise setup direct subscription
     sub_.registerCallback(std::bind(&PointCloudToLaserScanNode::cloudCallback, this, _1));
+  }
+}
+
+void PointCloudToLaserScanNode::bodyPose(
+  const nav_msgs::msg::Odometry & pose, const std::string & frame,
+  Eigen::Matrix3d & rotation, Eigen::Vector3d & translation)
+{
+  const auto relative=tf2_->lookupTransform(pose.child_frame_id,
+    frame,tf2::TimePointZero);
+  const auto & oq=pose.pose.pose.orientation;const auto & ot=pose.pose.pose.position;
+  const auto & rq=relative.transform.rotation;const auto & rt=relative.transform.translation;
+  Eigen::Quaterniond world_q(oq.w,oq.x,oq.y,oq.z),relative_q(rq.w,rq.x,rq.y,rq.z);
+  if(!world_q.coeffs().allFinite() || std::abs(world_q.norm()-1.)>.01)
+    throw std::runtime_error("Invalid floor reference pose");
+  rotation=world_q.normalized().toRotationMatrix()*
+    relative_q.normalized().toRotationMatrix();
+  translation=world_q.normalized()*Eigen::Vector3d(rt.x,rt.y,rt.z)+
+    Eigen::Vector3d(ot.x,ot.y,ot.z);
+}
+
+void PointCloudToLaserScanNode::finishPending(const nav_msgs::msg::Odometry * pose)
+{
+  if (!pending_observation_) {return;}
+  observation_timer_->cancel();
+  auto observation = std::move(*pending_observation_);
+  pending_observation_.reset();
+  Eigen::Matrix3d rotation = Eigen::Matrix3d::Identity();
+  Eigen::Vector3d translation = Eigen::Vector3d::Zero();
+  bool measured = false;
+  if (pose) {
+    try {
+      bodyPose(*pose, observation.header.frame_id, rotation, translation);
+      measured = true;
+    } catch (const std::exception &) {
+      // Preserve positives on missing or invalid transforms, as on timeout.
+    }
+  }
+  publishObservation(observation, measured, rotation, translation);
+}
+
+void PointCloudToLaserScanNode::publishObservation(
+  Observation & observation, bool measured, const Eigen::Matrix3d & rotation,
+  const Eigen::Vector3d & translation)
+{
+  auto & observed_obstacles = observation.hits;
+  const bool positive_only = observation.positive_only;
+  const bool unclassified = observation.unclassified;
+  // Persistent geometry uses only genuine endpoints, never angular fill.
+  if (confirm_low_returns_) {
+    const double stamp = rclcpp::Time(observation.header.stamp).seconds();
+    front_history_.filter(observed_obstacles, observation.ground, ground_clearance_, stamp,
+      rotation, translation, measured, get_clock()->now().seconds() - stamp, observation.samples);
+  }
+  sensor_msgs::msg::PointCloud2 observations;
+  observations.header = observation.header;
+  observations.height = 1;
+  observations.is_dense = true;
+  sensor_msgs::PointCloud2Modifier modifier(observations);
+  modifier.setPointCloud2FieldsByString(1, "xyz");
+  if (positive_only) {
+    // xyz uses a 16-byte layout; its padding byte can carry this mode flag
+    // without changing genuine XYZ, acquisition stamp, or point stride.
+    sensor_msgs::msg::PointField flag;
+    // Without an accepted plane these returns may include floor and
+    // overhead points. Keep the frame stamp for pairing with raw beams.
+    flag.name = unclassified ? "unclassified" : "positive_only";
+    flag.offset = 12;
+    flag.datatype=sensor_msgs::msg::PointField::UINT8;flag.count=1;
+    observations.fields.push_back(flag);
+  }
+  modifier.resize(observed_obstacles.size());
+  if (positive_only && !unclassified) {
+    for (std::size_t i=0;i<observed_obstacles.size();++i) {
+      observations.data[i*observations.point_step+12]=1;
+    }
+  }
+  if (!observed_obstacles.empty()) {
+    sensor_msgs::PointCloud2Iterator<float> x(observations, "x");
+    sensor_msgs::PointCloud2Iterator<float> y(observations, "y");
+    sensor_msgs::PointCloud2Iterator<float> z(observations, "z");
+    for (const auto & point : observed_obstacles) {
+      *x = point[0];
+      *y = point[1];
+      *z = point[2];
+      ++x;
+      ++y;
+      ++z;
+    }
+  }
+  obstacle_points_pub_->publish(observations);
+  if (obstacle_mirror_ && obstacle_mirror_->get_subscription_count()) {
+    obstacle_mirror_->publish(observations);
   }
 }
 
@@ -274,17 +374,9 @@ void PointCloudToLaserScanNode::cloudCallback(
     }
     if(nearest) {
       try {
-        const auto relative=tf2_->lookupTransform(nearest->child_frame_id,
-          cloud_msg->header.frame_id,tf2::TimePointZero);
-        const auto & oq=nearest->pose.pose.orientation;const auto & ot=nearest->pose.pose.position;
-        const auto & rq=relative.transform.rotation;const auto & rt=relative.transform.translation;
-        Eigen::Quaterniond world_q(oq.w,oq.x,oq.y,oq.z),relative_q(rq.w,rq.x,rq.y,rq.z);
-        if(!world_q.coeffs().allFinite() || std::abs(world_q.norm()-1.)>.01)
-          throw std::runtime_error("Invalid floor reference pose");
-        const Eigen::Matrix3d rotation=world_q.normalized().toRotationMatrix()*
-          relative_q.normalized().toRotationMatrix();
-        const Eigen::Vector3d translation=world_q.normalized()*Eigen::Vector3d(rt.x,rt.y,rt.z)+
-          Eigen::Vector3d(ot.x,ot.y,ot.z);
+        Eigen::Matrix3d rotation;
+        Eigen::Vector3d translation;
+        bodyPose(*nearest, cloud_msg->header.frame_id, rotation, translation);
         world_from_body=rotation;world_body_origin=translation;
         exact_ground_pose=best_age<=.02;
         if (level_scan_) {
@@ -480,53 +572,21 @@ void PointCloudToLaserScanNode::cloudCallback(
     }
   }
 
-  // Persistent geometry must use genuine filtered endpoints, never the
-  // artificial angular fill/spread below. Preserve XYZ and the sensor stamp.
-  if (confirm_low_returns_) {
-    front_history_.filter(observed_obstacles, ground, ground_clearance_, cloud_stamp,
-      world_from_body, world_body_origin, exact_ground_pose && ground_observation_supported,
-      get_clock()->now().seconds() - cloud_stamp);
-  }
+  // Keep acquisition order even on timeout or while the executor is busy.
+  // A cloud can beat its validated odometry by a few milliseconds. Only
+  // defer the XYZ output, never sleep in a callback or hold the live scan.
+  if (pending_observation_) {finishPending();}
   if (collect_obstacles) {
-    sensor_msgs::msg::PointCloud2 observations;
-    observations.header = cloud_msg->header;
-    observations.height = 1;
-    observations.is_dense = true;
-    sensor_msgs::PointCloud2Modifier modifier(observations);
-    modifier.setPointCloud2FieldsByString(1, "xyz");
-    if (positive_only) {
-      // xyz uses a 16-byte layout; its padding byte can carry this mode flag
-      // without changing genuine XYZ, acquisition stamp, or point stride.
-      sensor_msgs::msg::PointField flag;
-      // Without an accepted plane these returns may include floor and
-      // overhead points. Keep the frame stamp for pairing with raw beams.
-      flag.name = unclassified ? "unclassified" : "positive_only";
-      flag.offset = 12;
-      flag.datatype=sensor_msgs::msg::PointField::UINT8;flag.count=1;
-      observations.fields.push_back(flag);
-    }
-    modifier.resize(observed_obstacles.size());
-    if (positive_only && !unclassified) {
-      for (std::size_t i=0;i<observed_obstacles.size();++i) {
-        observations.data[i*observations.point_step+12]=1;
-      }
-    }
-    if (!observed_obstacles.empty()) {
-      sensor_msgs::PointCloud2Iterator<float> x(observations, "x");
-      sensor_msgs::PointCloud2Iterator<float> y(observations, "y");
-      sensor_msgs::PointCloud2Iterator<float> z(observations, "z");
-      for (const auto & point : observed_obstacles) {
-        *x = point[0];
-        *y = point[1];
-        *z = point[2];
-        ++x;
-        ++y;
-        ++z;
-      }
-    }
-    obstacle_points_pub_->publish(observations);
-    if (obstacle_mirror_ && obstacle_mirror_->get_subscription_count()) {
-      obstacle_mirror_->publish(observations);
+    Observation observation{cloud_msg->header, std::move(observed_obstacles),
+      std::move(points), ground, positive_only, unclassified};
+    if (observation_timer_ && !exact_ground_pose && ground_observation_supported &&
+      ground.valid)
+    {
+      pending_observation_.emplace(std::move(observation));
+      observation_timer_->reset();
+    } else {
+      publishObservation(observation, exact_ground_pose && ground_observation_supported,
+        world_from_body, world_body_origin);
     }
   }
   if (withhold_scan) {

@@ -2,7 +2,7 @@
 """Remember genuine deskewed obstacle endpoints independently of terrain grids."""
 from array import array
 from collections import deque
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from copy import deepcopy
 from itertools import chain
@@ -38,6 +38,7 @@ from obstacle_memory_model import (ObstacleMemory,RayEvidence,MovingRayEvidence,
                                    reference_clear_volumes,memory_checkpoint,restore_checkpoint,
                                    FAST_CLEAR_RADIUS, MOVING_CLEAR_RADIUS)
 from dynamic_obstacles import DynamicObstacles
+from wall_registration import WallRegistration
 
 
 MAP_POLL_INTERVAL = .020
@@ -181,6 +182,10 @@ class RememberedObstacles(Node):
         self.memory = ObstacleMemory(require_3d_clearing=True,max_observation_gap=.60,
                                      clear_window=clear_window)
         self.motion=DynamicObstacles(self.memory.resolution)
+        self.walls = WallRegistration()
+        self.wall_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='wall-registration')
+        self.wall_enabled = (self.lidar_source == 'unitree' and
+                             self.declare_parameter('register_wall_history', True).value)
         self.cpu_budget=BackgroundBudget()
         restore_file=self.declare_parameter('restore_state_file','').value
         self.checkpoint_restored=False
@@ -338,6 +343,8 @@ class RememberedObstacles(Node):
             # Replace transient-local navigation snapshots immediately. Keep
             # memory itself: loss of localization is not proof of free space.
             self.memory.pending_hits.clear()
+            if hasattr(self, 'walls'):
+                self.walls.reset()
             self.publish_maps(force=True)
 
     def save_state(self,request,response):
@@ -595,6 +602,9 @@ class RememberedObstacles(Node):
             fields={f.name for f in scan.fields}
             self.raw_paired=(scan.header.stamp.sec,scan.header.stamp.nanosec) in self.clouds
             if 'unclassified' in fields:
+                if self.walls.match.pairs:
+                    self.occupancy_revision += 1
+                self.walls.reset()
                 # The matching raw cloud can still prove a real 3-D crossing.
                 # Keep its timestamp for pairing, but leave obstacle geometry
                 # and the last classified safety snapshot untouched.
@@ -647,6 +657,21 @@ class RememberedObstacles(Node):
                     self.get_logger().error(self.fault)
                     self.publish_points()
                     return
+                if self.wall_enabled:
+                    odom = self.full_poses[(scan.header.stamp.sec, scan.header.stamp.nanosec)]
+                    if ('positive_only' in fields or not self.validated_pose_source or
+                            odom.child_frame_id != 'unitree_lidar_aligned'):
+                        self.walls.reset()
+                    else:
+                        origin = odom.pose.pose.position
+                        try:
+                            self.walls.observe(self.wall_worker, points, pose,
+                                np.array([origin.x, origin.y, origin.z]), stamp,
+                                self.memory, self.geometry_snapshot)
+                        except Exception as exc:
+                            self.walls.reset()
+                            self.get_logger().warning('Keeping original wall history: '+str(exc),
+                                                      throttle_duration_sec=5.)
             self.pending.popleft()
             return
 
@@ -665,6 +690,24 @@ class RememberedObstacles(Node):
                 chain.from_iterable(self.memory.cells.values()), dtype=float,
                 count=7*len(self.memory.cells)).reshape(-1, 7)
         return self.geometry
+
+    def merged_wall_mask(self, rows):
+        # Only the planning overlay and the viewer use this projection.
+        # The collision snapshot, checkpoint and clearing worker always use
+        # the complete unmodified observations.
+        if not self.wall_enabled or not self.walls.match.pairs:
+            return None
+        merged = self.walls.merged_keys(self.memory, self.motion)
+        if not merged:
+            return None
+        # Bound Python work to the local patch even on large maps.
+        keys = np.floor(rows[:, :2]/self.memory.resolution).astype(np.int64)
+        region = np.array(list(merged))
+        lo, hi = region.min(axis=0), region.max(axis=0)
+        inside = ((keys[:,0] >= lo[0]) & (keys[:,0] <= hi[0]) &
+                  (keys[:,1] >= lo[1]) & (keys[:,1] <= hi[1]))
+        inside[inside] = [tuple(k) in merged for k in keys[inside].tolist()]
+        return inside
 
     def publish_points(self):
         valid = self.localized and self.pose is not None and self.fault is None
@@ -713,15 +756,21 @@ class RememberedObstacles(Node):
             cells = cells[(np.sum(delta*delta, axis=1) <= 6.**2) &
                           np.isfinite(cells[:, 5:7]).all(axis=1)]
         # Cell centres avoid float32 rounding onto a neighbouring 5 cm key.
-        data = np.empty((len(cells), 4), dtype='<f4')
+        merged = self.merged_wall_mask(cells)
+        names = ('x','y','z_min','z_max')
+        if merged is not None:
+            names += ('merged_wall',)
+        data = np.empty((len(cells), len(names)), dtype='<f4')
         size = self.memory.resolution
         data[:, :2] = (np.floor(cells[:, :2]/size)+.5)*size
-        data[:, 2:] = cells[:, 5:7]
-        msg.height, msg.width, msg.point_step = 1, len(data), 16
-        msg.row_step = 16*len(data)
+        data[:, 2:4] = cells[:, 5:7]
+        if merged is not None:
+            data[:, 4] = merged
+        msg.height, msg.width, msg.point_step = 1, len(data), 4*len(names)
+        msg.row_step = msg.point_step*msg.width
         msg.is_dense = True
         msg.fields = [PointField(name=k,offset=i*4,datatype=PointField.FLOAT32,count=1)
-                      for i,k in enumerate(('x','y','z_min','z_max'))]
+                      for i,k in enumerate(names)]
         msg.data = array('B', data.tobytes())
         self.display_cells_pub.publish(msg)
 
@@ -785,6 +834,8 @@ class RememberedObstacles(Node):
                 close_evidence[:5]),throttle_duration_sec=2.)
         self.status_pub.publish(String(data=json.dumps({
             'localized':self.localized,'cells':len(self.memory.cells),'scan_age':age,
+            'wall_shift_xy_m':self.walls.match.shift,
+            'merged_wall_cells':len(self.walls.merged_keys(self.memory,self.motion)),
             'background_cpu_limited':self.cpu_budget.overloaded,
             'host_cpu_busy':self.cpu_budget.busy,
             'observation_mode':self.observation_mode,
@@ -858,7 +909,9 @@ class RememberedObstacles(Node):
                 self.published_maps[key] = revision
                 self.published_map_content.pop(key, None)
             return
-        world=self.geometry_snapshot()[:, :2]
+        geometry = self.geometry_snapshot()
+        world = geometry[:, :2]
+        merged = self.merged_wall_mask(geometry) if getattr(self, 'wall_enabled', False) else None
         for key,source in list(self.maps.items()):
             try:
                 if source.header.frame_id == self.frame:
@@ -887,6 +940,13 @@ class RememberedObstacles(Node):
                 ix=np.floor((oc*dx+os*dy)/resolution).astype(np.int64)
                 iy=np.floor((-os*dx+oc*dy)/resolution).astype(np.int64)
                 inside=(ix>=0)&(ix<out.info.width)&(iy>=0)&(iy<out.info.height)
+                if merged is not None:
+                    # Never assert free space or erase occupied terrain. A
+                    # non-merged cell at the same resolution always wins.
+                    by_wall = inside & merged
+                    yy, xx = iy[by_wall], ix[by_wall]
+                    grid[yy, xx] = np.where(grid[yy, xx] == 0, -1, grid[yy, xx])
+                    inside &= ~merged
                 grid[iy[inside],ix[inside]]=100
                 payload = grid.tobytes()
                 origin = out.info.origin
@@ -914,6 +974,7 @@ def main():
     try:
         spin_with_signals(node)
     finally:
+        node.wall_worker.shutdown(wait=True,cancel_futures=True)
         node.worker.shutdown(wait=True,cancel_futures=True)
         node.destroy_node()
         if rclpy.ok():rclpy.shutdown()

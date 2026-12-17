@@ -222,8 +222,13 @@ code and the controller configuration.
 
 The default LIO DWB controller prefers 0.85 m/s in open space. Passing
 targets 0.65 m/s when clearance permits. Recovery spins remain capped at
-1.0 rad/s. The forward ceiling rises from 0.80 to 0.90 m/s as clearance
-increases from 35 to 55 cm. For pure turns the ceiling rises from 1.40 to
+1.0 rad/s. The usual forward ceiling rises from 0.80 to 0.90 m/s as clearance
+increases from 35 to 55 cm. During established straight walking (measured
+forward speed at least 0.22 m/s, lateral speed up to 0.03 m/s and yaw rate
+up to 0.10 rad/s), an obstacle passing alongside can allow 0.80 m/s at
+30 cm lateral clearance and 0.90 m/s at 40 cm. This affects only the soft
+forward limit. The minimum across all obstacles and predicted poses still
+applies. For pure turns the ceiling rises from 1.40 to
 1.55 rad/s between 20 and 40 cm outside the padded pivot circle. Braking
 and collision checks can slow or stop the robot at any time.
 
@@ -327,11 +332,25 @@ to the display and obstacle memory. At heights of 10 to 12 cm and forward
 distances over 53 cm through 1 m, within 27.5 cm of the centreline, a compact
 group in a single frame can be a near-floor echo. A point in this region
 must match within 4 cm in odometry in two of the three preceding accepted
-scans within 240 ms. Empty frames count as misses. A nearby taller return
-within 7 cm in XY preserves the base of an object immediately. Missing pose
-or floor support bypasses this additional check. Both live laser scans,
-the independent raw near guard and the original ground threshold remain
-unchanged. The check creates no clearing rays and never deletes old cells.
+scans within 240 ms. Empty frames count as misses.
+
+On the L1, a surface can alternate between below-threshold and 10–14 cm
+returns for one or two scans at a time. Within 19 cm to 1 m forward and
+35 cm either side, three lower samples above 2.5 cm and up to 8.5 cm
+trigger a stricter XYZ check. Samples must be within 5.5 cm in odometry XY
+in the current or previous three scans. For the first two scans after a
+reset the radius is 18 cm because the first sweep may already be high.
+In this case the obstacle must match both preceding scans within 4 cm.
+Flat floor alone does not trigger this check. A return above the applicable
+band (14 cm or 12 cm) within 7 cm in XY preserves the base of a taller
+object immediately. Missing pose or floor support bypasses the check.
+For other front returns up to 18 cm high, an isolated hit over six
+distinct 1 cm floor patches within a 5 cm radius needs one prior match
+within 4 cm before entering XYZ. This applies from 19 cm to 1 m forward
+within 27.5 cm of the centreline. A second distinct obstacle sample
+within 7 cm horizontally bypasses this additional check.
+Both live laser scans, the independent raw near guard and the original
+ground threshold remain unchanged. The check creates no clearing rays and never deletes old cells.
 The normal memory confirmation below still applies to the resulting XYZ.
 
 Unitree LIO navigation enables obstacle memory by default. HAP retains
@@ -345,6 +364,28 @@ from the localization bridge. This stream is published only after the same
 freshness, jump and startup checks that admit navigation odometry. Memory does
 not wait for the equivalent dynamic TF to traverse a second callback queue.
 Custom `full_pose_topic` inputs retain the independent timestamped TF check.
+
+With the default Unitree input, `obstacle_memory` enables
+`register_wall_history` on startup. After two stationary observations
+0.32–2 m apart, a background worker compares 32 scans per stop. It estimates
+a bounded horizontal translation from side and rear landmarks. At least
+three angular sectors must improve, with spatially distributed support and
+an unambiguous correlation peak. A single wall cannot provide this evidence.
+The forward patch must independently match the old surface, including
+measured height, lateral extent, ray occlusion and at least two recent
+occupied cells. A new observation at the old cell overrides the match.
+
+Only the local and global navigation grid overlays and retained live display
+samples coalesce duplicates. An otherwise free cell at the old position
+becomes unknown. Existing terrain costs and other occupied cells take
+precedence. The optional `merged_wall` field on
+`/visualization/confirmed_obstacle_cells` allows the viewer to restore
+the original samples. Fresh hits always display. Moving away, invalid poses
+or expired evidence withdraw the projection. No correction is applied to
+TF, the pose stream, collision points, saved memory or exported reference
+maps. Inspect `wall_shift_xy_m` and `merged_wall_cells` on
+`/safety/obstacle_memory_status` for the estimate and active merge count.
+
 The bridge keeps only the newest queued odometry. A timestamp-only delay still
 closes the physical motion gate at the original 0.30-second age limit, without
 cancelling the goal or clearing maps during the bounded input-timeout interval.
@@ -623,10 +664,13 @@ The LIO behavior tree checks the remaining four metres of its route at 5 Hz.
 It retains a valid path to the current target until an obstacle blocks
 the route, the clicked goal changes, or controller recovery requests a replan.
 In position-only LIO navigation each retry starts at the original XY.
-Within 80 cm, a fresh base transform permits a direct candidate with a
-pivot sampled every 0.04 rad or less and a straight approach sampled
-every 2 cm or less. The full path must pass IsPathValid. If the direct
-candidate fails, lattice planning remains available. Near the goal, the
+Within 80 cm, or within 4 m when the bearing differs from the current
+heading by at least 0.10 rad, a fresh base transform permits a direct
+candidate with a pivot sampled every 0.04 rad or less and a straight
+approach sampled every 2 cm or less. The full path must pass IsPathValid.
+If the direct candidate fails, lattice planning remains available. The
+tree checks the direct sweep again before committing a curved route in
+case the planner's costmap updated during the search. Near the goal, the
 tree rejects a lattice route that enters the arrival disk and then leaves
 by more than 40 cm from the endpoint before returning.
 The embedded RViz gold line uses /visualization/navigation_active_path.
@@ -642,21 +686,56 @@ The lattice planner checks both legs, and the tree validates the final
 cell-centre connection. Completion requires the actual base to be within
 the configured tolerance of the original click. A final direct-plan check
 before committing to a detour avoids unnecessary turns if an obstacle has
-just cleared. If blocked, the outer recovery waits one second between
-attempts and allows up to 15 retries.
+just cleared. The outer recovery allows up to 15 retries at one-second
+intervals. When obstacle memory is enabled, the tree checks whether
+occupied cells in /safety/navigation_global rule out all permitted arrival
+poses. This check accounts for endpoint offsets, cell size and heading
+sampling. If all orientations are blocked, the tree holds the original
+goal and retries as soon as the obstruction clears during the wait.
+The grid check can only veto planning. All ordinary path validation and
+execution checks remain in effect. A missing or expired snapshot leaves
+the decision to Nav2. The desktop reports the reason for the hold.
+
+With independent braking enabled, the red dots in RViz show a sample of the latest native L1 near returns
+at 2 Hz. The independent near guard uses every eligible return and retains
+geometry for 200 ms. Its minimum half-length is 38 cm plus a 1 cm measurement
+margin, even with the 60 cm yellow navigation footprint. Walking, turning
+and recovery now check this geometry when selecting a command. A 150 ms
+braking reserve influences the choice between feasible forward arcs.
+The desktop starts Unitree L1 navigation in monitor-only mode on every
+new launch. The map label `L1 NEAR BRAKE OFF` means the raw near returns
+are used for diagnostics only by the independent guard. The
+controller, spin behavior and final gate ignore those additional endpoints.
+The measured scan, obstacle memory, collision monitor, sensor health and
+pose validity checks remain active. A raw-only obstacle can go undetected
+by these remaining checks. To restore independent braking, set
+`GO2_L1_NEAR_BRAKING=on` in the desktop environment before launching the UI.
+Direct ROS launches keep independent braking enabled by default. Connecting
+to an existing navigation stack keeps its original mode. Verify the mode
+using `unitree_near_braking` in `/safety/motion_diagnostics`.
+
+Run `bash scripts/check_navigation_regressions.sh --only unitree_pole`
+to check both passing directions and turning after a measured retreat.
+
+Run `bash scripts/check_navigation_regressions.sh --only open_goal`
+to exercise a covered off-axis click, clearance, a second obstruction
+after the first step, and final arrival on the same action.
 DWB gives more weight to following the current path
 so it can take a detour that initially moves away from the goal. The controller
 checks projected returns against the HAP near-contact region along its braking
 arc. In a narrow passage, DWB navigation uses both measured walls to steer
-the 76 × 35 cm protected body toward the middle. The stable-rotation shim
+the 60 × 35 cm configured footprint toward the middle. The stable-rotation shim
 preserves its ramp and direction on replans to the same goal. A checked
 reposition runs to its bounded endpoint while every remaining segment is
 rechecked. Corridor and short detour commands limit acceleration during
 established walking. During forward tracking, acceleration toward cruise
 is limited to 0.60 m/s² when the adjusted trajectory passes the current
 safety checks. Small steering corrections are filtered over 0.10 s.
-Stops, pivots and reverse commands bypass this preference. Short arcs preserve the target curvature to within
-0.06 rad/s of the yaw rate for the selected speed. Each adjusted path
+Stops, pivots and reverse commands bypass this preference. For short detours
+the steering ramp stays within 0.06 rad/s of the target yaw rate. If the
+nominal arc grazes a post, the controller also tries two same-side bends
+at the selected speed, adding up to 0.24 rad/s within the clearance limit.
+Each adjusted path
 must pass the execution and costmap checks. The independent collision
 monitor and observation freshness gate check commands before reaching the base.
 
@@ -719,6 +798,9 @@ braking reductions apply immediately. The base receives depth-one velocity comma
 so old ramp samples do not queue ahead of a stop.
 After an obstacle blocks translation, restarting requires fresh forward scans
 showing a safe command over at least 80 ms of scan time.
+After a blocked pivot, including a veto of the final ramped turn, the gate
+requires 100 ms of clear scan time. It rechecks the candidate while stopped.
+A timer tick on an unchanged scan cannot advance the clearance interval.
 
 
 The forward-observation gate retains the timestamp of the last actual forward
@@ -756,7 +838,7 @@ processing time and pending-job state. Motion-gate logs include raw/Unitree reas
 and the specific reason, input and output of a safety intervention.
 
 
-The independent physical execution envelope remains 0.76 x 0.35 m. LIO global
+The configured execution rectangle measures 0.60 x 0.35 m. LIO global
 planning retains its physical-width hard band and 0.42 m soft inflation, while
 local inflation remains 0.18 m. The local controller window is 5 x 5 m. Live
 terrain grids are 6 x 6 m locally and 10 x 10 m globally, with a matching
@@ -789,12 +871,14 @@ Navigation cell resolution is an independent control and is unchanged here.
 reference is published when a subscriber attaches, including while stationary.
 
 
-The fixed hard-stop rectangle uses the same configured physical protection:
-0.38 m forward/backward and 0.175 m to either side.
+The fixed hard-stop rectangle and the yellow polygon on `/safety/body_footprint`
+extend 0.30 m forward and backward and 0.175 m to either side of `base_link`.
+Check the physical overhang of the head, tail and attachments before field use.
+The independent Unitree near guard retains its 0.38 m front reference.
 Protection beyond the fixed rectangle uses a speed-dependent braking arc,
 including scan age, 0.25 s reaction allowance and uniform deceleration at
 the configured 0.90 m/s² / 1.50 rad/s² limits. At 0.45 m/s with 80 ms scan
-age, the forward checked extent is about 0.71 m. These are command-model
+age, the scan-based forward checked extent is about 0.56 m. These are command-model
 assumptions, not a measured
 physical braking guarantee. Humble's
 STOP condition uses `count > max_points`, so `EmergencyStop.max_points: 0`
@@ -1072,6 +1156,46 @@ do not become supported surface tracks. NumPy correspondence and per-frame
 surface caching bound processing cost. The hard stop rectangle, swept-footprint
 checks and sensor-age limits remain active independently. This estimator is
 not object identification or a guarantee of physical dynamic-obstacle avoidance.
+
+### Short-term crossing prediction
+
+The scan gate looks for compact groups of at least three measured endpoints
+moving toward the centreline over three consecutive scans. It matches them in
+odometry using the pose at acquisition. Missing poses, ambiguous matches,
+large gaps and discontinuities discard motion evidence. Angular fill and
+spread bins still block the robot but cannot establish a crossing.
+
+The gate publishes measured odometry-frame XY positions and velocities on
+`/navigation/crossing_motion`. During forward travel, DWB compares time-stamped
+candidate poses with predicted obstacle positions for up to 1.40 seconds
+from acquisition. When the normal forward gait would intersect the crossing,
+it favors clear curves passing behind the moving object at 95% or more of
+the current cruise target within the existing clearance limits. The curve
+must keep making progress toward the goal over the forecast interval.
+Opposing crossings, empty snapshots and observations older than 0.20 seconds
+leave the ordinary ranking in place.
+`/navigation/trajectory_diagnostics` reports `crossing_active` and the number
+of preferred candidates in `crossing_options` before other critics run.
+
+Lateral predictions do not apply an extra speed cap or change the costmaps.
+The ordinary proximity limits, measured scan, braking, memory and native
+near-field checks remain active. The final gate also rechecks longitudinal
+closing motion when no recovery ramp is active. The diagnostic forecast
+checks the current arc at measured and half crossing pace for up to 0.90
+seconds. Sparse measurements or merged objects may prevent prediction.
+
+In `/safety/motion_diagnostics`, `crossing_points` counts measured endpoints
+with confirmed lateral motion. `crossing_contact_from_scan_s` is the predicted
+contact time from acquisition for the requested arc after caution limiting,
+or null when no contact is predicted. Compare `scan_bins_inside_stop_zone`
+with `measured_inside_stop_zone` to distinguish filled bins from measured
+returns. The measured count is null when height metadata is unavailable.
+
+Run `bash scripts/check_navigation_regressions.sh --only crossing_steering`
+to exercise both directions and a late crossing in a synthetic world.
+The check measures the first steering response, minimum and time-weighted
+mean forward commands and time stopped over the first 2.4 seconds. It also
+checks body overlap during the crossing and forward progress to the goal.
 
 After building, the standing guard can be tested against a mock sport service
 without contacting the robot:

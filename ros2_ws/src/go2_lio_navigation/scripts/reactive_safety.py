@@ -100,6 +100,106 @@ def stop_zone_clear(points, front=.51, rear=.51, half_width=.33):
                           (np.abs(cloud[:, 1]) <= half_width)))
 
 
+class CrossingPrediction:
+    """Short-lived crossing evidence from scan-ordered measured returns.
+
+    Associate compact segments in odometry, then express their velocity in
+    the latest scan frame. Only the current endpoints are ever projected.
+    """
+    horizon = .90
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.stamp = -math.inf
+        self.pose = None
+        self.segments = []
+        self.points = []
+        self.projected_points = self.projected_velocities = None
+        self.world_motion = np.empty((0,4), dtype="<f4")
+
+    def observe(self, points, heights, stamp, pose):
+        dt = stamp - self.stamp
+        old, last_pose = self.segments, self.pose
+        self.reset()
+        if (pose is None or heights is None or not len(points) or
+                not all(math.isfinite(v) for v in (*pose, stamp))):
+            return
+        if (last_pose is None or not .025 <= dt <= .15 or
+                math.hypot(pose[0]-last_pose[0], pose[1]-last_pose[1]) > .20 or
+                abs(math.remainder(pose[2]-last_pose[2], 2*math.pi)) > .30):
+            old = []
+        self.stamp, self.pose = stamp, pose
+        # Projection marks angular fill/spread with NaN. It remains in all
+        # geometric checks but cannot establish the motion of a surface.
+        measured = np.isfinite(heights) & (heights > 0.)
+        xy = np.asarray(points, dtype=float)[measured]
+        if len(xy) < 3:
+            return
+        z = heights[measured]
+        gaps = np.diff(xy, axis=0)
+        edges = np.r_[0, np.flatnonzero(np.sum(gaps*gaps, axis=1) > .11**2)+1, len(xy)]
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        rotation = np.array([[c, -s], [s, c]])
+        groups = []
+        for start, end in zip(edges, edges[1:]):
+            if end-start < 3:
+                continue
+            group = xy[start:end]
+            if not (0. < group[0,0] < 2.5 and abs(group[0,1]) < 1.8):
+                continue
+            world = group @ rotation.T + pose[:2]
+            low, high = world.min(axis=0), world.max(axis=0)
+            extent = high-low
+            if not .06 <= max(extent) <= .65:
+                continue
+            groups.append((group, (low+high)*.5, extent, float(np.median(z[start:end]))))
+            if len(groups) > 24:
+                return
+        # Mutual uniqueness prevents two nearby clusters borrowing one
+        # another's motion when they merge or split.
+        matches = []
+        for _, center, extent, height in groups:
+            matches.append([j for j,(prev, size, h, _) in enumerate(old)
+                            if abs(height-h) <= .08 and
+                            math.hypot(*(center-prev)) <= 2.5*dt and
+                            max(abs(extent-size)) <= .08])
+        owners = [j for choices in matches for j in choices]
+        velocities = []
+        for (group, center, extent, height), choices in zip(groups, matches):
+            velocity = None
+            if len(choices) == 1 and owners.count(choices[0]) == 1:
+                prev, _, _, prior = old[choices[0]]
+                velocity = (center-prev)/dt
+                if prior is not None and math.hypot(*(velocity-prior)) <= .50:
+                    ux, uy = rotation.T @ ((velocity+prior)*.5)
+                    side = float(np.mean(group[:,1]))
+                    # Both intervals must show inward motion. A receding
+                    # object still receives the ordinary static checks.
+                    if (abs(uy) >= .40 and side*uy < 0. and
+                            all(math.copysign(1.,uy)*(rotation[:,1] @ v) >= .25
+                                for v in (velocity,prior))):
+                        self.points.extend(group)
+                        velocities.extend([(ux,uy)]*len(group))
+            self.segments.append((center, extent, height, velocity))
+        # Report both measured and slower crossings in the contact diagnostic.
+        # DWB receives only measured motion. Neither forecast caps the speed.
+        if self.points:
+            speeds = np.asarray(velocities)
+            world = np.asarray(self.points) @ rotation.T + pose[:2]
+            self.world_motion = np.column_stack((world, speeds @ rotation.T)).astype('<f4')
+            self.projected_points = np.asarray(self.points*2)
+            self.projected_velocities = np.vstack((speeds, speeds*.5))
+
+    def contact(self, vx, vy, wz, front, width, horizon):
+        if not self.points:
+            return math.inf
+        return arc_collision_time(self.projected_points, vx, vy, wz, front, width,
+                                  min(self.horizon, horizon),
+                                  point_velocity=self.projected_velocities)
+
+
 class ClosingApproach:
     """Estimate surface-normal approach after measured ego-motion compensation.
 
@@ -117,6 +217,7 @@ class ClosingApproach:
         self.tracks = []
         self.pose = None
         self.track_heights = None
+        self.crossing = CrossingPrediction()
 
     def observe(self, points, stamp, ego_velocity=(0., 0., 0.), ego_pose=None, point_heights=None):
         self.points = list(points)
@@ -148,6 +249,7 @@ class ClosingApproach:
         heights = (np.asarray(point_heights,dtype=float) if point_heights is not None else None)
         if heights is not None and heights.shape!=(len(self.points),):
             raise ValueError('Endpoint heights must match the observed points')
+        self.crossing.observe(self.points, heights, stamp, ego_pose)
         height_paired = (heights is not None and self.track_heights is not None and
                          len(self.track_heights)==len(previous))
         previous_heights = self.track_heights if height_paired else None
@@ -262,41 +364,45 @@ class ClosingApproach:
     def surface_rate(cls, points, x, y, dt):
         return cls.model_rate(cls.surface_model(points), x, y, dt)
 
-    def scale(self, vx, now, vy=0., wz=0., path_half_width=.33):
+    def scale(self, vx, now, vy=0., wz=0., path_half_width=.33, *, first_hit=None):
         if vx <= 1.e-6 or not math.isfinite(self.distance):
             return 1.
         age = max(0., now-self.stamp)
         contact = arc_collision_time(
             self.points, vx, vy, wz, self.stop_front, path_half_width,
-            age+.20+self.horizon, point_closing=self.rates)
+            age+.20+self.horizon, point_closing=self.rates, first_hit=first_hit)
         if not math.isfinite(contact):
             return 1.
         # Reserve 0.20 s before predicted contact for command/physical response.
         available_time = contact-age-.20
         return max(0., min(1., available_time/self.horizon))
 
+    def moving_clear(self, vx, vy, wz, age, front, half_width):
+        horizon = age+.25+max(math.hypot(vx,vy)/.90,abs(wz)/1.50)
+        if self.closing <= 0.:
+            return True
+        moving = [(p, rate) for p, rate in zip(self.points,self.rates) if rate > 0.]
+        return not math.isfinite(arc_collision_time(
+            [p for p,rate in moving],vx,vy,wz,front,half_width,horizon,
+            point_closing=[rate for p,rate in moving]))
+
     def braking_scale(self, vx, vy, wz, now, front, half_width, minimum_translation=.22):
         """Hard recheck after recovery; do not compound the soft TTC fraction.
 
-        Static returns use the existing decelerating swept arc. Moving returns
-        additionally cover the full physical response/stopping interval, with
-        conservative constant ego velocity over that interval. Every emitted
+        Static returns use the existing decelerating swept arc. Longitudinal
+        motion covers the response/stopping interval. Lateral forecasts
+        only inform DWB steering and diagnostics. Every emitted
         ratio is checked itself, rather than multiplying another soft limit
         into the already limited acceleration ramp on every 20 ms tick.
         """
         age = max(0., now-self.stamp)
-        moving = [(p, rate) for p, rate in zip(self.points,self.rates) if rate > 0.]
         for ratio in braking_ratios(vx, vy, wz, minimum_translation):
             x,y,w = ratio*vx,ratio*vy,ratio*wz
             if not turn_is_clear(self.points,x,y,w,front,half_width,
                                  braking_horizon(x,y,w,age)):
                 continue
-            horizon = age+.25+max(math.hypot(x,y)/.90,abs(w)/1.50)
-            if moving and math.isfinite(arc_collision_time(
-                    [p for p,rate in moving],x,y,w,front,half_width,horizon,
-                    point_closing=[rate for p,rate in moving])):
-                continue
-            return ratio
+            if self.moving_clear(x,y,w,age,front,half_width):
+                return ratio
         return 0.
 
 
@@ -354,20 +460,28 @@ def close_clearance_scale(points, vx, vy, wz, half_length=.51, half_width=.33):
                angular_limit/abs(wz) if abs(wz) > angular_limit else 1.)
 
 
-def anticipated_clearance_limits(points, half_length, half_width, vx, vy, wz, pure_turn=False):
+def anticipated_clearance_limits(points, half_length, half_width, vx, vy, wz, pure_turn=False,
+                                 *, allow_straight_pass=True):
     """Soft envelope at current pose and 0.2/0.4/0.6 s along measured motion.
 
     Match motion_geometry.hpp. Preview changes preference only; it does not
     replace freshness, observed-space, braking or full-body collision checks.
     """
     cloud=np.asarray(points,dtype=float).reshape(-1,2)
+    straight_pass = (allow_straight_pass and not pure_turn and math.isfinite(vx+vy+wz) and vx >= .22
+                     and abs(vy) <= .03 and abs(wz) <= .10)
     def limits(p):
         if pure_turn:
             gap=float(np.min(np.hypot(p[:,0],p[:,1])-math.hypot(half_length,half_width),initial=np.inf))
         else:
             p=p[(p[:,0]>=0.)&(p[:,0]<=1.)]
-            gap=float(np.min(np.hypot(np.maximum(np.abs(p[:,0])-half_length,0.),
-                                     np.maximum(np.abs(p[:,1])-half_width,0.)),initial=np.inf))
+            lateral = np.maximum(np.abs(p[:,1])-half_width, 0.)
+            gaps = np.hypot(np.maximum(np.abs(p[:,0])-half_length, 0.), lateral)
+            gap = float(np.min(gaps, initial=np.inf))
+            if straight_pass:
+                passing = np.maximum(gaps, lateral + np.clip(lateral-.25, 0., .15))
+                forward = float(np.min(passing, initial=np.inf))
+                return _clearance_speed_limits(forward, False)[0], _clearance_speed_limits(gap, False)[1]
         return _clearance_speed_limits(gap, pure_turn)
     result=limits(cloud)
     if pure_turn or vx<.10 or not math.isfinite(vx+vy+wz):return result

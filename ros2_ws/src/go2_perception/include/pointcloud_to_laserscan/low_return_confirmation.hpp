@@ -103,7 +103,8 @@ public:
   using Point = std::array<float, 3>;
   void filter(std::vector<Point> & obstacles, const GroundPlane & ground, double threshold,
     double stamp, const Eigen::Matrix3d & rotation, const Eigen::Vector3d & origin,
-    bool measured_pose_and_ground, double age)
+    bool measured_pose_and_ground, double age,
+    const std::vector<Eigen::Vector3d> & samples = {})
   {
     if (!measured_pose_and_ground || !ground.valid || !ground.normal.allFinite() ||
       !std::isfinite(ground.offset) || !std::isfinite(stamp) || !rotation.allFinite() ||
@@ -128,49 +129,102 @@ public:
     // Work in the yaw-only footprint frame for the front corridor and in
     // odometry for matching. A narrow low object may move across grid edges.
     const auto planar = planar_from_body(rotation);
-    Frame current{stamp, {}};
-    std::vector<std::size_t> indices;
+    Frame current{stamp, {}, {}};
+    std::vector<Eigen::Vector2d> floor;
+    // A low patch that alternates with a lower surface in the same world
+    // column needs independent scans. These samples never authorize clearing.
+    for (const auto & p : samples) {
+      if (!p.allFinite()) {continue;}
+      const double h = ground.height(p);
+      if (h < -.025 || h > .085) {continue;}
+      const Eigen::Vector3d q = planar * p;
+      if (q.x() < .19 || q.x() > 1.1 || std::abs(q.y()) > .45) {continue;}
+      if (h <= .025) {
+        floor.push_back(q.head<2>());
+        if (floor.size() > 2048) {history_.clear(); return;}
+        continue;
+      }
+      current.lower.push_back((rotation * p + origin).head<2>());
+      if (current.lower.size() > 2048) {
+        history_.clear();
+        return;
+      }
+    }
+
+    // Allow for the 2 cm spread of a single low burst across the old
+    // 14 cm boundary. This only applies with a conflicting lower surface.
+    constexpr double burst_top = .16;
+    struct Candidate {std::size_t index; bool alternating; bool isolated;};
+    std::vector<Candidate> candidates;
     std::vector<Eigen::Vector3d> higher;
+    std::vector<Eigen::Vector3d> raised;
     for (std::size_t i = 0; i < obstacles.size(); ++i) {
       const auto & xyz = obstacles[i];
       const Eigen::Vector3d p(xyz[0], xyz[1], xyz[2]);
       const Eigen::Vector3d q = planar * p;
-      if (q.x() < .45 || q.x() > 1.08 || std::abs(q.y()) > .35) {continue;}
-      const double height = ground.height(p);
-      if (height > .12) {
-        higher.push_back(q);
-      } else if (height >= threshold - 1.e-6 && q.x() > .38 + .15 &&
-        q.x() <= 1. && std::abs(q.y()) <= .175 + .10)
+      if (q.x() < .12 || q.x() > 1.08 || std::abs(q.y()) > .42) {continue;}
+      const double h = ground.height(p);
+      raised.push_back(q);
+      if (h > .12) {higher.push_back({q.x(), q.y(), h});}
+      if (h >= threshold - 1.e-6 && h <= .18 && q.x() >= .19 &&
+        q.x() <= 1. && std::abs(q.y()) <= .35)
       {
-        indices.push_back(i);
-        current.points.push_back(rotation * p + origin);
+        const Eigen::Vector3d world = rotation * p + origin;
+        const bool alternating = h <= burst_top && hasLowerSurface(world.head<2>(), current);
+        if (alternating || (h <= .12 && q.x() > .38 + .15 && std::abs(q.y()) <= .275)) {
+          candidates.push_back({i, alternating, false});
+        } else if (floor.size() >= 6 && std::abs(q.y()) <= .275) {
+          candidates.push_back({i, false, true});
+        }
+        current.points.push_back(world);
       }
       // Bound the work on dense scenes. Preserve all positives on overload.
-      if (indices.size() > 512 || higher.size() > 512) {
+      if (current.points.size() > 512 || raised.size() > 1024 || higher.size() > 512) {
         history_.clear();
         return;
       }
     }
 
     std::vector<bool> pending(obstacles.size(), false);
-    for (std::size_t k = 0; k < indices.size(); ++k) {
-      const auto & xyz = obstacles[indices[k]];
-      const Eigen::Vector3d q = planar * Eigen::Vector3d(xyz[0], xyz[1], xyz[2]);
-      // Preserve the foot of a taller object, even on its first observation.
-      if (std::any_of(higher.begin(), higher.end(), [&](const Eigen::Vector3d & other) {
-          return (q - other).head<2>().squaredNorm() <= .07 * .07;
-        })) {continue;}
-      int matches = 0;
-      for (const auto & frame : history_) {
-        const auto & world = current.points[k];
-        if (std::any_of(frame.points.begin(), frame.points.end(), [&](const Eigen::Vector3d & prior) {
-            return (world - prior).squaredNorm() <= .04 * .04;
-          })) {++matches;}
+    for (const auto & candidate : candidates) {
+      const auto & xyz = obstacles[candidate.index];
+      const Eigen::Vector3d p(xyz[0], xyz[1], xyz[2]);
+      const Eigen::Vector3d q = planar * p;
+      // A single L1 hit can sit 16 cm above a densely observed floor.
+      // Never defer a supported post or a cluster on this evidence alone.
+      if (candidate.isolated) {
+        if (!denseFloorBelow(q.head<2>(), floor) ||
+          std::any_of(raised.begin(), raised.end(), [&](const Eigen::Vector3d & other) {
+            return (q-other).head<2>().squaredNorm() <= .07*.07 &&
+                   (q-other).squaredNorm() > 1.e-8;
+          })) {continue;}
       }
-      pending[indices[k]] = matches < 2;
+      // XY overlap alone does not connect a detached high echo to a low
+      // patch. Keep the high echo itself. A nearby vertical continuation
+      // (e.g. the foot of a post) still admits the low points immediately.
+      const double support_height = candidate.alternating ? burst_top : .12;
+      const double h = ground.height(p);
+      if (!candidate.isolated && std::any_of(higher.begin(), higher.end(),
+        [&](const Eigen::Vector3d & other) {
+          return other.z() > support_height && other.z() <= h + .10 &&
+                 (q - other).head<2>().squaredNorm() <= .07 * .07;
+        })) {continue;}
+      const Eigen::Vector3d world = rotation * p + origin;
+      int matches = 0;
+      for (auto it = history_.rbegin(); it != history_.rend(); ++it) {
+        const bool hit = std::any_of(it->points.begin(), it->points.end(),
+          [&](const Eigen::Vector3d & prior) {
+            return (world - prior).squaredNorm() <= .04 * .04;
+          });
+        if (!hit && candidate.alternating) {break;}
+        if (hit && ++matches == 2) {break;}
+      }
+      // For an isolated return, one independent repeat is enough. The
+      // immediate safety and planning scans have already been populated.
+      pending[candidate.index] = matches < (candidate.isolated ? 1 : 2);
     }
-    // At 15 Hz require three of four scans, including the current one.
-    // Empty scans count as misses. Never synthesize or replay endpoints.
+    // With conflicting surface measurements require three consecutive hits.
+    // Elsewhere the original three-of-four rule tolerates a missed scan.
     history_.push_back(std::move(current));
     if (history_.size() > 3) {history_.pop_front();}
     std::size_t kept = 0;
@@ -180,7 +234,49 @@ public:
     obstacles.resize(kept);
   }
 private:
-  struct Frame {double stamp; std::vector<Eigen::Vector3d> points;};
+  struct Frame
+  {
+    double stamp;
+    std::vector<Eigen::Vector3d> points;
+    std::vector<Eigen::Vector2d> lower;
+  };
+
+  static bool denseFloorBelow(
+    const Eigen::Vector2d & xy, const std::vector<Eigen::Vector2d> & floor)
+  {
+    // Count distinct 1 cm patches, not repeated packets at one position.
+    // Use one memory-cell radius in the level frame, including on slopes.
+    std::array<bool, 121> cells{};
+    int count = 0;
+    for (const auto & p : floor) {
+      const Eigen::Vector2d delta = p - xy;
+      if (delta.squaredNorm() > .05 * .05) {continue;}
+      const int x = std::clamp(static_cast<int>(std::floor(delta.x() * 100.)), -5, 5);
+      const int y = std::clamp(static_cast<int>(std::floor(delta.y() * 100.)), -5, 5);
+      auto & seen = cells[(x + 5) * 11 + y + 5];
+      if (!seen && ++count >= 6) {return true;}
+      seen = true;
+    }
+    return false;
+  }
+
+  bool hasLowerSurface(const Eigen::Vector2d & xy, const Frame & current) const
+  {
+    // A restart can land on the first of two consecutive high sweeps.
+    // Until two prior scans exist, look for the surrounding raised patch.
+    // Once primed, require local evidence within about one memory cell.
+    const double radius = history_.size() < 2 ? .18 : .055;
+    int count = 0;
+    const auto supported = [&](const Frame & frame) {
+        for (const auto & p : frame.lower) {
+          if ((xy - p).squaredNorm() <= radius * radius && ++count >= 3) {return true;}
+        }
+        return false;
+      };
+    if (supported(current)) {return true;}
+    return std::any_of(history_.rbegin(), history_.rend(), supported);
+  }
+
   std::deque<Frame> history_;
   Eigen::Vector3d origin_{Eigen::Vector3d::Zero()};
   Eigen::Matrix3d rotation_{Eigen::Matrix3d::Identity()};

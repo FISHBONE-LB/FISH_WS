@@ -6,6 +6,7 @@
 #include "dwb_core/trajectory_critic.hpp"
 #include "dwb_core/exceptions.hpp"
 #include "go2_navigation/costmap_geometry.hpp"
+#include "go2_navigation/crossing_preference.hpp"
 #include "go2_navigation/execution_safety.hpp"
 #include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
@@ -38,6 +39,13 @@ public:
     clock_ = node->get_clock();
     execution_safety_ = std::make_unique<ExecutionSafety>(
       node, dwb_plugin_name_, costmap_ros_->getBaseFrameID());
+    if (execution_safety_->enabled()) {
+      crossing_sub_ = node->create_subscription<CrossingPreference::Cloud>(
+        "/navigation/crossing_motion", rclcpp::SensorDataQoS().keep_last(1),
+        [this](CrossingPreference::Cloud::ConstSharedPtr message) {
+          std::atomic_store(&latest_crossing_, std::move(message));
+        });
+    }
     diagnostics_ = rclcpp::create_publisher<std_msgs::msg::String>(
       node, "/navigation/trajectory_diagnostics", rclcpp::QoS(1).best_effort());
   }
@@ -77,6 +85,10 @@ public:
       now,measured_speed,velocity.theta,!execution_.enabled || execution_.ready);
     turn_limits_=turn_caution_.update(clearance_limits(points,footprint.first,footprint.second,true),
       now,measured_speed,velocity.theta,!execution_.enabled || execution_.ready);
+    const bool walking = execution_.ready && cruise_active_ && velocity.x >= minimum_;
+    crossing_.prepare(walking ? std::atomic_load(&latest_crossing_) : nullptr,
+      costmap_ros_->getGlobalFrameID(), now, pose, std::min(preferred_cruise_,limits_.linear),
+      footprint.first, footprint.second, std::atan2(goal.y-pose.y, goal.x-pose.x));
     // Every accepted sample is bounded by these speed limits. Cull points
     // outside the longest possible contact horizon once for all the samples.
     execution_.discard_points_outside_command_horizon(
@@ -87,6 +99,7 @@ public:
       std::hypot(previous_.x, previous_.y) < 1.e-5 &&
       std::abs(previous_.theta) <= turn_limits_.angular + 1.e-5 &&
       execution_.allows(0., 0., previous_.theta);
+    crossing_options_ = 0;
     rejected_ = rejected_execution_ = rejected_turn_ = candidates_ = 0;
     return true;
   }
@@ -104,7 +117,8 @@ public:
       ++rejected_;
       throw dwb_core::IllegalTrajectoryException(name_, "Outside gait/clearance velocity envelope");
     }
-    if (!execution_.allows(v.x, v.y, v.theta)) {
+    double gait_cost = 0.;
+    if (!execution_.allows(v.x, v.y, v.theta, cruise_active_ ? &gait_cost : nullptr)) {
       ++rejected_execution_;
       throw dwb_core::IllegalTrajectoryException(
               name_, "Physical arc would be stopped or reduced below gait by the final safety gate");
@@ -122,7 +136,9 @@ public:
     }
     const double continuity = have_previous_ ? continuity_cost(v.x, v.y, v.theta,
       previous_.x, previous_.y, previous_.theta) : 0.0;
-    return continuity + (cruise_active_ ? cruise_weight_ *
+    const double crossing_cost = crossing_.cost(trajectory);
+    if (crossing_.active() && crossing_cost < CrossingPreference::neutral) {++crossing_options_;}
+    return continuity + crossing_cost + gait_cost + (cruise_active_ ? cruise_weight_ *
       cruise_speed_cost(speed, limits_.linear, preferred_cruise_) : 0.0);
   }
 
@@ -132,7 +148,8 @@ public:
     turn_commitment_.record(command.x, command.y, command.theta,
       previous_time_, turn_commitment_seconds_);
     turn_progress_.record(command.x,command.y,command.theta,evaluation_yaw_,previous_time_);
-    if (previous_time_ - last_diagnostic_ >= 0.5) {
+    if (crossing_.active() != last_crossing_ || previous_time_ - last_diagnostic_ >= 0.5) {
+      last_crossing_ = crossing_.active();
       last_diagnostic_ = previous_time_;
       std::ostringstream out;
       out << "{\"linear_limit\":" << limits_.linear << ",\"angular_limit\":" << limits_.angular
@@ -142,12 +159,19 @@ public:
           << ",\"turn_direction\":" << turn_commitment_.direction()
           << ",\"turn_stalled\":" << (turn_progress_.stalled() ? "true" : "false")
           << ",\"execution_ready\":" << (execution_.ready ? "true" : "false")
+          << ",\"crossing_active\":" << (crossing_.active() ? "true" : "false")
+          << ",\"crossing_options\":" << crossing_options_
           << ",\"command\":[" << command.x << ',' << command.theta << "]}";
       std_msgs::msg::String message; message.data = out.str(); diagnostics_->publish(message);
     }
   }
 
 private:
+  CrossingPreference crossing_;
+  bool last_crossing_{false};
+  unsigned int crossing_options_{0};
+  CrossingPreference::Cloud::ConstSharedPtr latest_crossing_;
+  rclcpp::Subscription<CrossingPreference::Cloud>::SharedPtr crossing_sub_;
   MotionLimits limits_, turn_limits_;
   SmoothCautionLimits walking_caution_,turn_caution_;
   double preferred_cruise_{.65}, cruise_weight_{2.0};

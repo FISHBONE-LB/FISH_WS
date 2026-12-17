@@ -104,24 +104,37 @@ constexpr double caution_min_angular = 0.70;
 // into a sub-gait command downstream. Independent braking remains mandatory.
 inline MotionLimits clearance_limits(
   const std::vector<ObstaclePoint> & points, double half_length, double half_width,
-  bool pure_turn = false)
+  bool pure_turn = false, bool straight_pass = false)
 {
   double clearance = std::numeric_limits<double>::infinity();
+  double passing_clearance = clearance;
   for (const auto & p : points) {
     if (pure_turn) {
       clearance = std::min(clearance,
         std::hypot(p.x, p.y) - std::hypot(half_length, half_width) - p.radius);
     } else if (p.x + p.radius >= 0.0 && p.x - p.radius <= 1.0) {
-      clearance = std::min(clearance, std::hypot(
-          std::max(std::abs(p.x) - half_length, 0.0),
-          std::max(std::abs(p.y) - half_width, 0.0)) - p.radius);
+      const double lateral = std::max(std::abs(p.y) - half_width, 0.);
+      const double gap = std::hypot(std::max(std::abs(p.x) - half_length, 0.), lateral) - p.radius;
+      clearance = std::min(clearance, gap);
+      if (straight_pass) {
+        // Only reduce the soft forward slowdown for a clear side pass.
+        // An approaching point in the travel corridor still limits speed.
+        const double side = lateral - p.radius;
+        passing_clearance = std::min(passing_clearance,
+          std::max(gap, side + std::clamp(side - .25, 0., .15)));
+      }
     }
   }
   const double blend = std::clamp(
     (clearance - (pure_turn ? 0.06 : 0.10)) / (pure_turn ? 0.14 : 0.25), 0.0, 1.0);
   // Extend the original curve only after reaching the old cruising limits.
   const double open = std::clamp((clearance - (pure_turn ? 0.20 : 0.35)) / 0.20, 0.0, 1.0);
-  return {caution_min_linear * (1. + blend) + 0.10 * open,
+  double linear = caution_min_linear * (1. + blend) + .10 * open;
+  if (straight_pass && !pure_turn) {
+    linear = caution_min_linear * (1. + std::clamp((passing_clearance - .10) / .25, 0., 1.)) +
+      .10 * std::clamp((passing_clearance - .35) / .20, 0., 1.);
+  }
+  return {linear,
     caution_min_angular * (1. + blend) + 0.15 * open};
 }
 
@@ -131,7 +144,9 @@ inline MotionLimits anticipated_clearance_limits(
   const std::vector<ObstaclePoint> & points,double half_length,double half_width,
   double vx,double vy,double wz,bool pure_turn=false)
 {
-  auto limits=clearance_limits(points,half_length,half_width,pure_turn);
+  const bool straight_pass = !pure_turn && std::isfinite(vx+vy+wz) &&
+    vx >= .22 && std::abs(vy) <= .03 && std::abs(wz) <= .10;
+  auto limits=clearance_limits(points,half_length,half_width,pure_turn,straight_pass);
   if (pure_turn || vx<.10 || !std::isfinite(vx+vy+wz)) {return limits;}
   std::vector<ObstaclePoint> future;future.reserve(points.size());
   for (const double t:{.20,.40,.60}) {
@@ -143,7 +158,7 @@ inline MotionLimits anticipated_clearance_limits(
       const double x=p.x-dx,y=p.y-dy;
       future.push_back({c*x+s*y,-s*x+c*y,p.radius});
     }
-    const auto next=clearance_limits(future,half_length,half_width);
+    const auto next=clearance_limits(future,half_length,half_width,false,straight_pass);
     limits.linear=std::min(limits.linear,next.linear);
     limits.angular=std::min(limits.angular,next.angular);
   }

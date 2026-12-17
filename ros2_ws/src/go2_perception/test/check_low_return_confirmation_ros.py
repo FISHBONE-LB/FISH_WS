@@ -50,16 +50,26 @@ def main():
         while time.monotonic() < deadline:
             rclpy.spin_once(node, timeout_sec=.002)
 
-    def send(points, measured=True, wait=True):
+    def send(points, measured=True, wait=True, pose_order='first'):
         stamp = node.get_clock().now().to_msg()
         pose = Odometry()
         pose.header = Header(stamp=stamp, frame_id='odom_lio')
         pose.child_frame_id = 'body'
         pose.pose.pose.orientation.w = 1.
-        poses.publish(pose)
-        spin(.008)  # Ensure the exact stamped pose is available to the projector.
+        if pose_order == 'first':
+            poses.publish(pose)
+            spin(.008)  # Ensure the exact stamped pose is available to the projector.
         clouds.publish(point_cloud2.create_cloud(Header(stamp=stamp, frame_id='body'),
             fields, (ground if measured else []) + points))
+        if pose_order == 'late':
+            # Send odometry only after receiving the live scan. XYZ must
+            # tolerate this ordering without holding up the safety output.
+            end = time.monotonic() + 1.
+            while latest['safety'].header.stamp != stamp:
+                assert time.monotonic() < end, 'Safety scan waited for odometry'
+                rclpy.spin_once(node, timeout_sec=.002)
+            assert latest['obstacles'].header.stamp != stamp
+            poses.publish(pose)
         if wait:
             end = time.monotonic() + 1.
             while time.monotonic() < end:
@@ -130,6 +140,41 @@ def main():
         send([[.49, 0., -.215]])
         count(1)
         print('PASS point near body protection envelope is immediate', flush=True)
+        lower = [[x, y, -.28] for x in (.44, .61) for y in (-.02, 0., .02)]
+        burst = [[.44, 0., -.21], [.61, 0., -.19], [.63, 0., -.21]]
+        for _ in range(3):
+            spin(.04)
+            send(lower)
+            count(0)
+            for _ in range(2):
+                spin(.04)
+                send(burst)
+                count(0)
+                assert any(abs(r - .44) < .01 for r in latest['safety'].ranges)
+                assert any(abs(r - .44) < .01 for r in latest['scan'].ranges)
+        spin(.04)
+        send(burst)
+        count(3)
+        print('PASS alternating surfaces remain live, persistent low obstacles enter XYZ', flush=True)
+        spin(.04)
+        send(lower)
+        mixed = [[.60, 0., -.21], [.61, 0., -.174], [.60, .02, .055]]
+        spin(.04)
+        send(mixed, pose_order='late')
+        count(1)
+        assert any(abs(r - .60) < .01 for r in latest['safety'].ranges)
+        spin(.04)
+        send(mixed, pose_order='missing')
+        count(3)
+        print('PASS late pose confirms only XYZ, missing pose retains all positives', flush=True)
+        floor = [[x, y, -.32] for x in (.415, .435, .455) for y in (-.02, 0., .02)]
+        for expected in (0, 1):
+            spin(.04)
+            send(floor + [[.435, 0., -.158]])
+            count(expected)
+            for name in ('safety', 'scan'):
+                assert any(abs(r - .435) < .01 for r in latest[name].ranges)
+        print('PASS isolated point over dense floor stays live and repeats into XYZ', flush=True)
         spin(.25)
         send([[.7, -.4, -.215]])
         count(1)

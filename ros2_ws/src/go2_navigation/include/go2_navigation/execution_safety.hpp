@@ -67,6 +67,23 @@ inline bool execution_arc_clear(
     points, vx, vy, wz, half_length, half_width, horizon));
 }
 
+// The reposition target has a radial position tolerance, not independent
+// longitudinal and lateral errors. The disc containing every possible corner
+// has radius hypot(length, width) + tolerance. Within that disc keep the
+// conservative padded rectangle sweep. This never trims the physical body.
+inline bool reposition_pivot_clear(
+  const std::vector<ObstaclePoint> & points, double angle,
+  double half_length, double half_width, double tolerance = .03)
+{
+  const double radius = std::hypot(half_length, half_width) + tolerance;
+  std::vector<ObstaclePoint> nearby;
+  for (const auto & p : points) {
+    if (p.x * p.x + p.y * p.y <= radius * radius) {nearby.push_back(p);}
+  }
+  return execution_arc_clear(nearby, 0., 0., angle,
+           half_length + tolerance, half_width + tolerance, 1.);
+}
+
 struct ExecutionContext
 {
   bool enabled{false}, ready{false}, front_observed{false};
@@ -96,11 +113,22 @@ struct ExecutionContext
       reverse_space_observed(raw,half_length,half_width,distance);
   }
 
-  bool pivot_clear(double angle) const
+  // Match scan_safety_gate's independent UnitreeNearGuard even if the
+  // navigation footprint is shortened. Include its 1 cm measurement margin.
+  double native_length() const {return std::max(.38, half_length) + .01;}
+  double native_width() const {return std::max(.15, half_width) + .01;}
+
+  bool native_clear(double vx, double vy, double wz, double duration, double extra = 0.) const
+  {
+    return execution_arc_clear(native, vx, vy, wz,
+             native_length() + extra, native_width() + extra, duration);
+  }
+
+  bool pivot_clear(double angle, double tolerance = 0.) const
   {
     return std::isfinite(angle) &&
-           execution_arc_clear(points,0.,0.,angle,half_length,half_width,1.) &&
-           execution_arc_clear(native,0.,0.,angle,half_length+.01,half_width+.01,1.) &&
+           execution_arc_clear(points,0.,0.,angle,half_length+tolerance,half_width+tolerance,1.) &&
+           native_clear(0.,0.,angle,1.,tolerance) &&
            (near_guard_half_width <= 0. || !std::isfinite(execution_arc_contact_time(
              raw,0.,0.,angle,(near_guard_end-near_guard_start)*.5,
              near_guard_half_width,1.,(near_guard_start+near_guard_end)*.5,true)));
@@ -108,12 +136,12 @@ struct ExecutionContext
 
   void discard_points_outside_command_horizon(double max_speed, double max_yaw)
   {
-    const double braking = scan_age + .25 + .5 * std::max(max_speed / .90, max_yaw / 1.50);
+    const double braking = std::max(scan_age, native_age) + .25 + .5 * std::max(max_speed / .90, max_yaw / 1.50);
     const double horizon = std::max(braking, scan_age + response_time + approach_time);
-    const double extent = std::max(std::hypot(half_length+.01, half_width+.01),
+    const double extent = std::max(std::hypot(native_length(), native_width()),
       std::hypot(std::max(std::abs(near_guard_start), std::abs(near_guard_end)),
       near_guard_half_width));
-    const double radius = extent + max_speed * horizon + 1.e-6;
+    const double radius = extent + max_speed * (horizon + .15) + 1.e-6;
     const auto outside = [radius](const ObstaclePoint & p) {
         return std::hypot(p.x, p.y) > radius;
       };
@@ -123,8 +151,9 @@ struct ExecutionContext
     }
   }
 
-  bool allows(double vx, double vy, double wz) const
+  bool allows(double vx, double vy, double wz, double * gait_cost = nullptr) const
   {
+    if (gait_cost) {*gait_cost = 0.;}
     if (!enabled) {return true;}
     if (!ready || !std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(wz)) {
       return false;
@@ -142,7 +171,7 @@ struct ExecutionContext
     // Previously these returns could reject a command only AFTER DWB selected
     // it, so the same physically unexecutable walking/turning arc kept winning.
     const double native_braking = native_age+.25+.5*std::max(speed/.90,std::abs(wz)/1.50);
-    if (!execution_arc_clear(native,vx,vy,wz,half_length+.01,half_width+.01,native_braking)) {
+    if (!native_clear(vx,vy,wz,native_braking)) {
       return false;
     }
     // Sweep the projected counterpart of the raw HAP stop region as well.
@@ -158,6 +187,10 @@ struct ExecutionContext
     // Match the gate's soft contact-time slowdown instead of treating its
     // entire approach horizon as a hard obstacle. Keep the full-speed braking
     // test above: a gentle slowdown must never excuse an imminent collision.
+    // Score a little beyond the gate horizon so a currently legal walking
+    // arc about to fall below gait can yield to an equally fast clear arc.
+    // This is a preference only. Preserve the original hard rejection test.
+    constexpr double reserve = .15;
     const double contact_horizon = scan_age + response_time + approach_time;
     double contact = std::numeric_limits<double>::infinity();
     if (vx > 1.e-6) {
@@ -172,6 +205,20 @@ struct ExecutionContext
       const double scale = std::clamp(
         (contact - scan_age - response_time) / approach_time, 0.0, 1.0);
       if (speed * scale + 1.e-5 < minimum_translation) {return false;}
+    }
+    if (gait_cost && vx > 0. && speed >= minimum_translation) {
+      const double floor_time = scan_age + response_time + approach_time * minimum_translation / speed;
+      if (!std::isfinite(contact) && floor_time + reserve > contact_horizon) {
+        contact = std::min(
+          execution_arc_contact_time(raw, vx, vy, wz, half_length, half_width, floor_time + reserve),
+          execution_arc_contact_time(memory, vx, vy, wz, half_length, half_width, floor_time + reserve));
+      }
+      *gait_cost = .65 * std::clamp(1. - (contact - floor_time) / reserve, 0., 1.);
+      // A thin post can first appear in the native stream. Prefer an arc
+      // that will still pass the braking check a few control cycles later.
+      if (!native_clear(vx, vy, wz, native_braking + reserve)) {
+        *gait_cost = std::max(*gait_cost, .65);
+      }
     }
     return true;
   }

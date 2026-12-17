@@ -70,6 +70,7 @@ install(FILES scripts/idle_stand.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/obstacle_memory.py DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/navigation_fault_guard.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/obstacle_memory_model.py DESTINATION lib/${PROJECT_NAME})
+install(FILES scripts/wall_registration.py DESTINATION lib/${PROJECT_NAME})
 install(FILES scripts/dynamic_obstacles.py DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)

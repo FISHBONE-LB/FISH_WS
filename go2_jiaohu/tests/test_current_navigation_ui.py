@@ -262,6 +262,15 @@ def test_external_navigation_reports_planner_failures_and_new_goal_resets_them()
     assert '稳定步速' in notice()
     status(3, 4)
     assert not notice()
+    blocked = SimpleNamespace(name='bt_navigator_navigate_to_pose_rclcpp_node',
+                              msg='Goal area blocked: no free body orientation at (-0.34, -0.98)')
+    worker._on_planner_log(blocked)
+    assert not notice()
+    status(4, 2)
+    worker._on_planner_log(blocked)
+    assert '障碍地图' in notice() and '重试' in notice()
+    status(4, 4)
+    assert not notice()
 
 
 def test_standalone_driving_view_uses_ui_voxel_sizes_and_drops_unmatched_ground():

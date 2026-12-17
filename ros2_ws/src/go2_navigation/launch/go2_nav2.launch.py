@@ -71,10 +71,15 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             # Keep the exact approach first, even during recovery. This lets
             # a temporary obstruction clear without changing the destination.
             choices = planning.find('Fallback')
+            # Keep planning_goal stable for path identity and completion.
+            # Only a new search needs a bearing from the current position.
+            # Do not re-anchor the map click when odometry changes.
+            reuse = choices.find('Sequence')
+            branch.find('ComputePathToPose').set('goal', '{route_goal}')
             commit = branch.find('RememberPlanningGoal')
             branch.remove(commit)
             ET.SubElement(branch, 'ConnectLatticeGoal', candidate='{candidate_path}',
-                          goal='{planning_goal}', maximum_offset=endpoint_tolerance,
+                          goal='{route_goal}', maximum_offset=endpoint_tolerance,
                           path='{exact_path}', connection='{goal_connection}')
             ET.SubElement(branch, 'IsPathValid', path='{goal_connection}',
                           server_timeout='{server_timeout}')
@@ -82,7 +87,7 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             branch.append(commit)
             # The alternative uses identical connection and validation checks.
             retry = ET.SubElement(choices, 'RetryArrivalHeading', request='{goal}',
-                                  goal='{planning_goal}', candidate='{approach_goal}',
+                                  goal='{route_goal}', candidate='{approach_goal}',
                                   approach_offset=str(approach_offset), route='{approach_route}')
             alternative = deepcopy(branch)
             compute = alternative.find('ComputePathToPose')
@@ -103,7 +108,20 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             controls['goal_checker_plugins'].append('approach_checker')
             for sequence, checker in ((branch, 'goal_checker'), (alternative, 'approach_checker')):
                 ET.SubElement(sequence, 'SetBlackboard', output_key='arrival_checker', value=checker)
-            # Reuse a healthy path first. For a fresh near goal, try a
+            if use_memory:
+                # A position-only approach can rotate or shift the endpoint
+                # by approach_offset. Only veto when none of these poses fits.
+                front, rear, width = configured_protection(params_file)
+                area = ET.Element('GoalAreaAvailable', goal='{planning_goal}',
+                                  length=str(min(front, rear)), width=str(width),
+                                  offset=str(approach_offset))
+                planning.insert(list(planning).index(choices), area)
+                # Wake the original action on fresh clearance, without waiting
+                # out the entire one-second recovery or bypassing validation.
+                wake = deepcopy(area)
+                wake.set('wait_if_blocked', 'true')
+                recovery.find("ReactiveFallback[@name='RecoveryFallback']").insert(1, wake)
+            # Reuse a healthy path first. For a fresh off-axis goal, try a
             # checked pivot and straight approach before imposing a lattice
             # heading. A blocked sweep falls through to the regular planner.
             nearby = ET.Element('Sequence')
@@ -113,15 +131,77 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             accept.set('candidate', '{short_path}')
             nearby.append(accept)
             ET.SubElement(nearby, 'SetBlackboard', output_key='arrival_checker', value='goal_checker')
+            # After truncating away travelled poses, recheck a substantial
+            # detour against the latest costmap. If the shortcut is blocked,
+            # validate and retain the original route instead of dropping it.
+            old_valid = reuse.find('IsPathValid')
+            reuse.remove(old_valid)
+            shorten = ET.SubElement(reuse, 'Fallback')
+            shortcut = deepcopy(nearby)
+            shortcut.find('ShortArrivalPath').set('remaining', '{validation_path}')
+            shorten.append(shortcut)
+            shorten.append(old_valid)
             choices.insert(list(choices).index(branch), nearby)
-            # An obstacle may clear while computing the two-leg detour.
-            # Only on successful detour planning, recheck the direct route
-            # before committing to a turn. Keep both candidates independent.
-            staged = ET.SubElement(retry, 'Sequence')
-            staged.append(compute)
-            prefer_direct = ET.SubElement(staged, 'Fallback')
-            prefer_direct.append(deepcopy(branch))
-            prefer_direct.append(alternative)
+            # The confirmed grid can clear one costmap update before the
+            # planner. A direct sweep may have just failed against the old
+            # grid while the subsequent lattice search sees a free route.
+            # Recheck before handing that first curved route to FollowPath.
+            # Keep the lattice result intact if the sweep is still blocked.
+            choose_route = ET.Element('Fallback')
+            choose_route.append(deepcopy(nearby))
+            use_lattice = ET.SubElement(choose_route, 'Sequence')
+            for child in list(branch)[1:]:
+                branch.remove(child)
+                use_lattice.append(child)
+            branch.append(choose_route)
+            # A different arrival heading does not require visiting a
+            # fixed waypoint. Ask the same footprint planner for one leg
+            # first, retaining the old staged manoeuvre as the last resort.
+            retries = ET.SubElement(retry, 'Fallback')
+            single = ET.Element('ComputePathToPose', server_timeout='1000',
+                                goal='{approach_goal}', path='{approach_path}', planner_id='GridBased')
+            # In either search the obstacle can clear between costmap
+            # updates. Never commit a new bend without rechecking direct.
+            for planner in (single, compute):
+                staged = ET.SubElement(retries, 'Sequence')
+                staged.append(planner)
+                prefer_direct = ET.SubElement(staged, 'Fallback')
+                prefer_direct.append(deepcopy(nearby))
+                prefer_direct.append(deepcopy(branch))
+                prefer_direct.append(deepcopy(alternative))
+            search = ET.SubElement(choices, 'Sequence')
+            ET.SubElement(search, 'LatestGoalPose', input='{planning_goal}', output='{route_goal}',
+                          anchor_frame='odom_lio', position_only_approach='true', refresh_bearing='true')
+            attempts = ET.SubElement(search, 'Fallback')
+            for option in (branch, retry):
+                choices.remove(option)
+                attempts.append(option)
+            if use_memory:
+                # A feasible centre and a clear perimeter do not rule out
+                # an occupied cell wholly inside a particular body pose.
+                def check_arrival(goal, path=None):
+                    check = deepcopy(area)
+                    check.set('check_heading', 'true')
+                    check.set('goal', goal)
+                    if path:
+                        check.set('arrival_path', path)
+                    return check
+
+                # Check the actual terminal pose, including any permitted
+                # offset, before committing a candidate or reusing a route.
+                for seq in choices.iter('Sequence'):
+                    remember = seq.find('RememberPlanningGoal')
+                    if remember is not None:
+                        seq.insert(list(seq).index(remember), check_arrival(
+                            '{planning_goal}', remember.get('candidate')))
+                    compute_one = seq.find('ComputePathToPose')
+                    if compute_one is not None:
+                        seq.insert(list(seq).index(compute_one),
+                                   check_arrival(compute_one.get('goal')))
+                    compute_two = seq.find('ComputePathThroughPoses')
+                    if compute_two is not None:
+                        seq.insert(list(seq).index(compute_two), check_arrival('{approach_goal}'))
+                reuse.insert(1, check_arrival('{planning_goal}', '{path}'))
             pipeline.find('.//FollowPath').set('goal_checker_id', '{arrival_checker}')
         for item in tree.iter('CanReusePath'):
             item.set('endpoint_tolerance',path_tolerance)
@@ -187,7 +267,8 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             'execution_safety.minimum_translation': controller.get('gait_min_translation', .22),
             'execution_safety.raw_sensor_x': float(LaunchConfiguration('sensor_x').perform(context)),
             'execution_safety.unitree_constraints_required':
-                LaunchConfiguration('lidar_source').perform(context)=='unitree',
+                (LaunchConfiguration('lidar_source').perform(context) == 'unitree' and
+                 LaunchConfiguration('unitree_near_monitor_only', default='false').perform(context) != 'true'),
         })
         behavior = selected_params['behavior_server']['ros__parameters']
         behavior['spin']['plugin'] = 'go2_navigation::CheckedSpin'
@@ -330,6 +411,8 @@ def generate_launch_description():
     ld.add_action(DeclareLaunchArgument('autostart', default_value='true'))
     ld.add_action(DeclareLaunchArgument('use_obstacle_memory', default_value='false'))
     ld.add_action(DeclareLaunchArgument('lidar_source',default_value='hap',choices=['hap','unitree']))
+    ld.add_action(DeclareLaunchArgument('unitree_near_monitor_only', default_value='false',
+                                        choices=['true', 'false']))
     ld.add_action(DeclareLaunchArgument(
         'use_composition', default_value='true',
         description='Run Nav2 servers in one isolated component container'))

@@ -915,10 +915,16 @@ class RosNavigationWorker(QThread):
         self._external_goal_active = bool(active)
 
     def _on_planner_log(self, message):
-        if not self._external_goal_active or message.name.rsplit('.', 1)[-1] != 'planner_server':
+        if not self._external_goal_active:
             return
+        source = message.name.rsplit('.', 1)[-1]
         text = message.msg.lower()
-        if 'goal is occupied' in text:
+        if source in ('bt_navigator_navigate_to_pose_rclcpp_node', 'bt_navigator') and (
+                text.startswith('goal area blocked:')):
+            issue = '障碍地图显示目标处机身空间不足'
+        elif source != 'planner_server':
+            return
+        elif 'goal is occupied' in text:
             issue = '目标处机身空间不足'
         elif 'no valid path found' in text:
             issue = '未找到可通行路径'

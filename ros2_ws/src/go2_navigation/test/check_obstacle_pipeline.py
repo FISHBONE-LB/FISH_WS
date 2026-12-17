@@ -45,6 +45,7 @@ class Fixture(Node):
         self.direct_scan_enabled = True
         self.remember_obstacles = remember_obstacles
         self.last_map_publish = 0.
+        self.covered_goal = None
         self.box_x = None
         self.first_box_scan = None
         self.box_width = 0.44
@@ -257,6 +258,11 @@ class Fixture(Node):
             grid.info.origin.position.x = grid.info.origin.position.y = -size*0.05
             grid.info.origin.orientation.w = 1.0
             grid.data = array('b', [0]) * (size*size)
+            if self.covered_goal and pub is self.global_map:
+                gx, gy = self.covered_goal
+                i = math.floor((gx - grid.info.origin.position.x) / grid.info.resolution)
+                j = math.floor((gy - grid.info.origin.position.y) / grid.info.resolution)
+                grid.data[j * size + i] = 100
             pub.publish(grid)
             self.last_map_publish = now
         if self.scan_override is not None:
@@ -400,7 +406,7 @@ def start_navigation(fixture, processes, use_composition=True):
         'ros2', 'launch', 'go2_navigation', 'go2_nav2.launch.py',
         'mapping_mode:=true', 'lio_mode:=true', 'use_obstacle_memory:='+str(with_memory).lower(),
         'use_composition:='+str(use_composition).lower(),
-        'log_level:=warn' if '--near-goal-cluster' in sys.argv else 'log_level:=error'], start_new_session=True))
+        'log_level:=warn' if '--near-goal-cluster' in sys.argv or '--open-goal' in sys.argv else 'log_level:=error'], start_new_session=True))
 
 
 def check_rejected_gait(fixture):
@@ -601,7 +607,9 @@ def check_near_goal_cluster(fixture):
 def check_arrival_heading(fixture):
     """A post past the goal clips the nose, but a side-on approach fits."""
     fixture.floor_z = -.37
-    fixture.box_x, fixture.box_y, fixture.box_width = 1.52, .017, .06
+    # Keep the post inside the configured nose, but outside the side.
+    # The old fixed 32 cm gap no longer clips the 60 cm body.
+    fixture.box_x, fixture.box_y, fixture.box_width = 1.20 + fixture.half_length - .04, .017, .06
     fixture.wait_active('bt_navigator')
     fixture.until(fixture.navigator.server_is_ready)
     fixture.until(lambda: fixture.first_box_scan is not None and fixture.costmap is not None)
@@ -631,6 +639,75 @@ def check_arrival_heading(fixture):
     assert result.result().status == 4, (result.result(),fixture.x,fixture.y,fixture.yaw)
     assert math.hypot(fixture.x-target.x,fixture.y-target.y) <= fixture.goal_tolerance+1.e-6
     print('PASS original goal reached with post still present', flush=True)
+
+
+def check_open_goal(fixture):
+    """Replay the field click, first covered by the map and then clear."""
+    fixture.floor_z = -.37
+    target = (-.34, -.98)
+    fixture.covered_goal = target
+    tracking = []
+    fixture.create_subscription(NavPath, '/navigation/tracking_path', tracking.append, 5)
+    fixture.wait_active('bt_navigator')
+    fixture.until(fixture.navigator.server_is_ready)
+
+    def target_cost():
+        m = fixture.costmap
+        if not m:
+            return -1
+        x = math.floor((target[0] - m.info.origin.position.x) / m.info.resolution)
+        y = math.floor((target[1] - m.info.origin.position.y) / m.info.resolution)
+        return m.data[y*m.info.width+x]
+
+    fixture.until(lambda: target_cost() >= 99)
+    fixture.simulate_motion = True
+    goal = NavigateToPose.Goal()
+    goal.pose = fixture.goal_pose()
+    goal.pose.pose.position.x, goal.pose.pose.position.y = target
+    sent = fixture.navigator.send_goal_async(goal)
+    fixture.until(sent.done)
+    assert sent.result().accepted
+    result = sent.result().get_result_async()
+    start = time.monotonic()
+    fixture.until(lambda: time.monotonic() - start >= 1.35)
+    assert not result.done() and not tracking
+    held = [(vx, wz) for t, vx, wz in fixture.safe_history if t >= start]
+    assert held and all(v == 0. and w == 0. for v, w in held)
+    fixture.covered_goal = None
+    fixture.last_map_publish = 0.
+    fixture.until(lambda: 0 <= target_cost() < 99)
+    cleared = time.monotonic()
+    fixture.until(lambda: any(p.poses for p in tracking), timeout=2.)
+    delay = time.monotonic() - cleared
+    # A fresh obstruction after the first step must stop the unsafe route.
+    # The same NavigateToPose action should resume once the map clears.
+    fixture.until(lambda: math.hypot(fixture.x, fixture.y) > .07, timeout=7.)
+    fixture.covered_goal = target
+    fixture.last_map_publish = 0.
+    fixture.until(lambda: target_cost() >= 99)
+    fixture.until(lambda: abs(fixture.safe.linear.x) < .001 and
+                  abs(fixture.safe.angular.z) < .001, timeout=1.5)
+    assert not result.done()
+    fixture.covered_goal = None
+    fixture.last_map_publish = 0.
+    fixture.until(lambda: 0 <= target_cost() < 99)
+    released = time.monotonic()
+    fixture.until(lambda: fixture.safe.linear.x > .05, timeout=2.)
+    restart = time.monotonic() - released
+    print('First-step obstruction cleared, motion restored in %.3f s' % restart, flush=True)
+    assert restart < .75
+    fixture.until(result.done, timeout=16.)
+    assert result.result().status == 4, (fixture.x, fixture.y, fixture.yaw)
+    assert math.hypot(fixture.x-target[0], fixture.y-target[1]) <= fixture.goal_tolerance
+    length = math.hypot(*target)
+    routes = [np.array([(p.pose.position.x, p.pose.position.y) for p in path.poses])
+              for path in tracking if path.poses]
+    longest = max(np.linalg.norm(np.diff(route, axis=0), axis=1).sum() for route in routes)
+    lateral = max(abs(x*target[1]-y*target[0])/length for route in routes for x,y in route)
+    print('Field click: %.3f s to resume, longest path %.3f m, lateral %.3f m' %
+          (delay, longest, lateral), flush=True)
+    assert delay < .75 and longest <= length + .04 and lateral < .04
+    print('PASS covered goal held, direct route restored and original click reached', flush=True)
 
 
 def check_occupied_goal(fixture):
@@ -803,7 +880,7 @@ def main():
     processes = []
     fixture = None
     occupied_goal = '--occupied-goal' in sys.argv
-    direct_checks = {'--near-goal-cluster': check_near_goal_cluster, '--arrival-heading': check_arrival_heading, '--rejected-gait':check_rejected_gait, '--rear-arrival':check_rear_arrival, '--lattice':check_lattice_navigation,
+    direct_checks = {'--open-goal': check_open_goal, '--near-goal-cluster': check_near_goal_cluster, '--arrival-heading': check_arrival_heading, '--rejected-gait':check_rejected_gait, '--rear-arrival':check_rear_arrival, '--lattice':check_lattice_navigation,
                      '--occupied-goal': check_occupied_goal, '--dynamic-detour': check_dynamic_detour,
                      '--stable-arrival': check_stable_arrival}
     direct_check = next((check for flag, check in direct_checks.items() if flag in sys.argv), None)

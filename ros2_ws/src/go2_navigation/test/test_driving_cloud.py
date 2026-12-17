@@ -15,6 +15,29 @@ from go2_navigation.driving_cloud import (
 
 
 class DrivingCloudTests(unittest.TestCase):
+    def test_merged_wall_retains_original_samples_and_never_hides_a_live_hit(self):
+        cache = RollingLiveVoxels()
+        plane = PoseStamped()
+        plane.pose.orientation.w = 1.
+        tf = Transform()
+        tf.rotation.w = 1.
+
+        def cloud(t, frame, names, data):
+            fields = [PointField(name=k,offset=i*4,datatype=7,count=1) for i,k in enumerate(names)]
+            return create_cloud(Header(stamp=Time(seconds=t).to_msg(),frame_id=frame),
+                                fields,np.asarray(data,dtype=np.float32).reshape(-1,len(fields)))
+
+        def view(t, merged, hits):
+            cache.on_memory(cloud(t,'odom_lio',['x','y','z_min','z_max','merged_wall'],
+                                  [[1.025,.025,.1,.4,merged],[.825,.025,.1,.4,0.]]))
+            return cache.update(cloud(t,'base_link','xyz',hits),plane,tf)
+
+        points = [[1.025,.025,.2],[.825,.025,.2]]
+        self.assertEqual(view(1,0,points).width,2)
+        self.assertEqual(view(2,1,[]).width,1)
+        self.assertEqual(view(3,0,[]).width,2)
+        self.assertEqual(view(4,1,points).width,2)
+
     def test_fast_display_columns_preserve_signed_cells_and_large_extent(self):
         from go2_navigation.driving_cloud import xy_keys
         for points in (np.array([[-.001,0.,0.],[-.08,0.,1.],[0.,0.,0.],

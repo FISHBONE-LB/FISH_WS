@@ -375,7 +375,12 @@ def main():
         print('PASS the final gate stops before the remembered box despite missing current returns',flush=True)
         points = np.frombuffer(f.remembered_cloud.data,dtype='<f4').reshape(-1,3)
         box_edge = float(points[np.abs(points[:,0]-1.)<.05,1].max())
-        f.command_linear=0.;f.command_angular=.65;f.x=1.30;f.y=box_edge+.195;f.yaw=0.
+        # Place the measured corner outside the rectangle but inside the
+        # pivot sweep. A fixed .30/.195 offset misses the 60 x 35 cm body.
+        length, width = f.motion_diagnostic['collision_half_extents']
+        dx, dy = length-.04, width+.02
+        assert math.hypot(dx, dy) < math.hypot(length, width)
+        f.command_linear=0.;f.command_angular=.65;f.x=1.+dx;f.y=box_edge+dy;f.yaw=0.
         f.wait(.6)
         assert f.safe.angular.z==0., f.motion_diagnostic
         f.command_angular=-.65

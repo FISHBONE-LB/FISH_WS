@@ -45,23 +45,33 @@ def braking_speed_scale(points, vx, vy, wz, half_length, half_width, scan_age=0.
 
 
 def arc_collision_time(points, vx, vy, wz, front, half_width, horizon, closing_other=0.,
-                       point_closing=None):
-    """Predict contact on this commanded arc, with conservative forward closing.
+                       point_closing=None, *, point_velocity=None, first_hit=None):
+    """Predict contact along the commanded arc in the acquisition frame.
 
-    Only forward-corridor returns are extrapolated towards the robot; other
-    returns remain static. This does not identify or track individual people.
+    Forward closing rates apply only in the frontal corridor. An independent
+    crossing check supplies measured XY velocities in the same frame.
+    Optionally append the original endpoint index and time of first contact
+    for diagnostics, using the same samples as the safety decision.
     """
     cloud = np.asarray(points, dtype=float).reshape(-1, 2)
-    rates = (np.full(len(cloud),closing_other,dtype=float) if point_closing is None
-             else np.asarray(point_closing,dtype=float))
-    fastest=float(np.max(rates)) if len(rates) else 0.
+    if point_velocity is not None:
+        velocity = np.asarray(point_velocity, dtype=float)
+        if velocity.shape != cloud.shape or not np.isfinite(velocity).all():
+            raise ValueError('Expected one finite XY velocity per crossing point')
+        fastest = float(np.max(np.hypot(*velocity.T), initial=0.))
+    else:
+        rates = (np.full(len(cloud),closing_other,dtype=float) if point_closing is None
+                 else np.asarray(point_closing,dtype=float))
+        fastest=float(np.max(rates)) if len(rates) else 0.
+        count = min(len(cloud), len(rates))
+        cloud, rates = cloud[:count], rates[:count]
     radius = math.hypot(front, half_width)+(math.hypot(vx, vy)+fastest)*horizon
-    count = min(len(cloud), len(rates))
-    cloud, rates = cloud[:count], rates[:count]
     nearby = np.sum(cloud*cloud,axis=1) <= radius*radius
-    cloud, rates = cloud[nearby], rates[nearby]
+    cloud = cloud[nearby]
     if not len(cloud):return math.inf
     steps = max(1, math.ceil(horizon/.04), math.ceil(abs(wz)*horizon/.025))
+    if point_velocity is not None:
+        steps = max(steps, math.ceil((fastest+math.hypot(vx,vy))*horizon/.025))
     t = horizon*np.arange(steps+1)/steps
     c,s = np.cos(wz*t)[:,None],np.sin(wz*t)[:,None]
     if abs(wz)<1.e-6:
@@ -69,13 +79,24 @@ def arc_collision_time(points, vx, vy, wz, front, half_width, horizon, closing_o
     else:
         dx=(vx*s[:,0]+vy*(c[:,0]-1.))/wz
         dy=(vx*(1.-c[:,0])+vy*s[:,0])/wz
-    closing=np.where((cloud[:,0]>0.)&(np.abs(cloud[:,1])<=.50),rates,0.)
-    px=cloud[None,:,0]-t[:,None]*closing-dx[:,None]
-    py=cloud[None,:,1]-dy[:,None]
-    contact=((np.abs(c*px+s*py)<=front+1.e-12)&
-             (np.abs(-s*px+c*py)<=half_width+1.e-12)).any(axis=1)
-    found=np.flatnonzero(contact)
-    return float(t[found[0]]) if len(found) else math.inf
+    if point_velocity is None:
+        closing=np.where((cloud[:,0]>0.)&(np.abs(cloud[:,1])<=.50),rates[nearby],0.)
+        px=cloud[None,:,0]-t[:,None]*closing-dx[:,None]
+        py=cloud[None,:,1]-dy[:,None]
+    else:
+        ux, uy = velocity[nearby].T
+        px=cloud[None,:,0]+t[:,None]*ux-dx[:,None]
+        py=cloud[None,:,1]+t[:,None]*uy-dy[:,None]
+    contact = ((np.abs(c*px+s*py) <= front+1.e-12) &
+               (np.abs(-s*px+c*py) <= half_width+1.e-12))
+    found = np.flatnonzero(contact.any(axis=1))
+    if not len(found):
+        return math.inf
+    at = float(t[found[0]])
+    if first_hit is not None:
+        column = np.argmax(contact[found[0]])
+        first_hit.append((int(np.flatnonzero(nearby)[column]), at))
+    return at
 
 
 def turn_is_clear(points, vx, vy, wz, half_length, half_width, horizon):

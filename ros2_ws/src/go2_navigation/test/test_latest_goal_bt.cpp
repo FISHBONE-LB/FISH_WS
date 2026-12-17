@@ -1,10 +1,12 @@
 #include "gtest/gtest.h"
 #include <chrono>
+#include <thread>
 #include "behaviortree_cpp_v3/bt_factory.h"
 #include "rclcpp/rclcpp.hpp"
 #include "tf2_ros/buffer.h"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "nav_msgs/msg/occupancy_grid.hpp"
 
 TEST(RetryArrivalHeading, ChangesOnlyOrientationOnFailureAndResetsForNewClick)
 {
@@ -38,6 +40,10 @@ TEST(RetryArrivalHeading, ChangesOnlyOrientationOnFailureAndResetsForNewClick)
   };
   const double first = try_plan();
   EXPECT_GT(first, 0.);
+  // Same click and anchored XY, but the base moved between searches.
+  goal.pose.orientation.z = std::sin(.01);
+  goal.pose.orientation.w = std::cos(.01);
+  board->set("goal", goal);
   blocked = false;
   const double chosen = try_plan();
   EXPECT_LT(chosen, 0.);
@@ -45,7 +51,7 @@ TEST(RetryArrivalHeading, ChangesOnlyOrientationOnFailureAndResetsForNewClick)
   auto click = goal;
   click.header.stamp.sec = 42;
   board->set("request", click);
-  EXPECT_DOUBLE_EQ(try_plan(), first);
+  EXPECT_NEAR(try_plan(), std::sin(.01 + std::acos(-1.)/8.), 1.e-10);
 }
 
 TEST(RetryArrivalHeading, OffsetIsBoundedAndNeverAccumulates)
@@ -524,8 +530,92 @@ TEST(ShortArrivalPath, FreshNearbyRearGoalUsesPivotAndMonotonicTranslation)
   EXPECT_NEAR(length, .30, 1.e-6);
   EXPECT_EQ(path.poses.back().pose.position, goal.pose.position);
   tree.haltTree();
-  goal.pose.position.x = 2.;
+  // Field click just outside the old 80 cm threshold.
+  goal.pose.position.x = -.34;
+  goal.pose.position.y = -.98;
   board->set("goal", goal);
+  ASSERT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
+  const auto off_axis = board->get<nav_msgs::msg::Path>("short");
+  double along = 0.;
+  for (const auto & pose : off_axis.poses) {
+    const auto & p = pose.pose.position;
+    EXPECT_NEAR(.98*p.x - .34*p.y, 0., 1.e-6);
+    EXPECT_GE(std::hypot(p.x, p.y), along);
+    along = std::hypot(p.x, p.y);
+  }
+  EXPECT_EQ(off_axis.poses.back().pose.position, goal.pose.position);
+  tree.haltTree();
+  goal.pose.position.x = 4.1;
+  board->set("goal", goal);
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  tree.haltTree();
+  goal.pose.position.x = 2.;
+  goal.pose.position.y = .18;
+  board->set("goal", goal);
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+}
+
+TEST(ShortArrivalPath, NewBearingAndShortcutUseTheRemainingDetourOnly)
+{
+  using Pose = geometry_msgs::msg::PoseStamped;
+  if (!rclcpp::ok()) {rclcpp::init(0, nullptr);}
+  auto node = std::make_shared<rclcpp::Node>("detour_test");
+  auto tf = std::make_shared<tf2_ros::Buffer>(node->get_clock());
+  geometry_msgs::msg::TransformStamped base;
+  base.header.frame_id = "odom_lio";
+  base.child_frame_id = "base_link";
+  base.header.stamp = node->now() - rclcpp::Duration::from_seconds(.05);
+  base.transform.rotation.w = 1.;
+  ASSERT_TRUE(tf->setTransform(base, "test"));
+  auto board = BT::Blackboard::create();
+  board->set("tf_buffer", tf);
+  board->set("node", node);
+  Pose goal;
+  goal.header.frame_id = "odom_lio";
+  goal.pose.position.x = 2.177;
+  goal.pose.position.y = -.127;
+  goal.pose.orientation.w = 1.;
+  board->set("goal", goal);
+  BT::BehaviorTreeFactory factory;
+  factory.registerFromPlugin(LATEST_GOAL_PLUGIN);
+  auto tree = factory.createTreeFromText(
+    "<root main_tree_to_execute='Main'><BehaviorTree ID='Main'><Sequence>"
+    "<LatestGoalPose input='{goal}' output='{route}' anchor_frame='odom_lio' "
+    "position_only_approach='true' refresh_bearing='true'/>"
+    "<ShortArrivalPath goal='{goal}' remaining='{remaining}' candidate='{short}'/>"
+    "</Sequence></BehaviorTree></root>", board);
+  nav_msgs::msg::Path path;
+  path.header = goal.header;
+  Pose first = goal;
+  first.pose.position.x = first.pose.position.y = 0.;
+  path.poses = {first, goal};
+  board->set("remaining", path);
+  ASSERT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_LT(board->get<Pose>("route").pose.orientation.z, 0.);
+  tree.haltTree();
+  base.header.stamp = node->now();
+  base.transform.translation.x = 1.61;
+  base.transform.translation.y = -1.31;
+  ASSERT_TRUE(tf->setTransform(base, "test"));
+  // Reject stale untrimmed prefixes, even if they look very long.
+  ASSERT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  const auto route = board->get<Pose>("route");
+  EXPECT_EQ(route.pose.position, goal.pose.position);
+  EXPECT_GT(route.pose.orientation.z, .5);
+  tree.haltTree();
+  first.pose.position.x = 1.61;
+  first.pose.position.y = -1.31;
+  Pose side = first;
+  side.pose.position.x = .90;
+  path.poses = {first, side, goal};
+  board->set("remaining", path);
+  ASSERT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
+  const auto shortcut = board->get<nav_msgs::msg::Path>("short");
+  EXPECT_EQ(shortcut.poses.back().pose.position, goal.pose.position);
+  EXPECT_EQ(board->get<Pose>("goal"), goal);
+  tree.haltTree();
+  path.poses = {first, goal};
+  board->set("remaining", path);
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
 }
 
@@ -552,7 +642,86 @@ TEST(ConnectLatticeGoal, RejectsNearGoalLoopButAllowsABlockedRouteDetour)
   board->set("input",path);
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
   tree.haltTree();
+  path.poses.front().pose.position.x = 2.18;
+  board->set("input", path);
+  EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::FAILURE);
+  tree.haltTree();
   path.poses[1].pose.position.y = .5;
   board->set("input",path);
   EXPECT_EQ(tree.tickRoot(), BT::NodeStatus::SUCCESS);
+}
+
+TEST(GoalAreaAvailable, RejectsCoveredGoalAndWakesOnlyOnClearance)
+{
+  if (!rclcpp::ok()) {rclcpp::init(0, nullptr);}
+  using Grid = nav_msgs::msg::OccupancyGrid;
+  auto opts = rclcpp::NodeOptions().arguments(
+    {"--ros-args", "-r", "/safety/navigation_global:=/test/confirmed_goal_grid"});
+  auto node = std::make_shared<rclcpp::Node>("goal_area_test", opts);
+  auto pub = node->create_publisher<Grid>(
+    "/test/confirmed_goal_grid", rclcpp::QoS(1).transient_local());
+  auto board = BT::Blackboard::create();
+  board->set("node", node);
+  BT::BehaviorTreeFactory factory;
+  factory.registerFromPlugin(LATEST_GOAL_PLUGIN);
+  auto make_tree = [&](std::string wake) {
+      return factory.createTreeFromText(
+        "<root main_tree_to_execute='Main'><BehaviorTree ID='Main'>"
+        "<GoalAreaAvailable goal='{goal}' length='0.38' width='0.175' offset='0.05' "
+        "wait_if_blocked='" + wake + "'/></BehaviorTree></root>", board);
+    };
+  auto check = make_tree("false");
+  auto wake = make_tree("true");
+  geometry_msgs::msg::PoseStamped goal;
+  goal.header.frame_id = "odom_lio";
+  goal.pose.position.x = -.34;
+  goal.pose.position.y = -.98;
+  goal.pose.orientation.w = 1.;
+  board->set("goal", goal);
+  Grid grid;
+  grid.header.frame_id = "odom_lio";
+  grid.info.resolution = .04;
+  grid.info.width = grid.info.height = 51;
+  grid.info.origin.position.x = -1.36;
+  grid.info.origin.position.y = -2.;
+  grid.info.origin.orientation.w = 1.;
+  grid.data.resize(51*51, 0);
+  auto send = [&]() {
+      pub->publish(grid);
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    };
+  for (int i=0; i<100 && !pub->get_subscription_count(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_EQ(pub->get_subscription_count(),1u);
+  EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::FAILURE);
+  grid.data[25*51+30] = 100;  // A post to one side allows another heading.
+  send();
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+  // A post inside the body can be clear of the centre and all four edges.
+  // Reject this heading without vetoing another heading at the same XY.
+  auto heading = factory.createTreeFromText(
+    "<root main_tree_to_execute='Main'><BehaviorTree ID='Main'>"
+    "<GoalAreaAvailable goal='{goal}' length='0.30' width='0.175' offset='0.05' "
+    "check_heading='true' arrival_path='{route}'/></BehaviorTree></root>", board);
+  nav_msgs::msg::Path route;
+  route.header = goal.header;
+  route.poses.push_back(goal);
+  board->set("route", route);
+  EXPECT_EQ(heading.tickRoot(), BT::NodeStatus::FAILURE);
+  heading.haltTree();
+  route.poses.back().pose.orientation.z = std::sqrt(.5);
+  route.poses.back().pose.orientation.w = std::sqrt(.5);
+  board->set("route", route);
+  EXPECT_EQ(heading.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::FAILURE);
+  grid.data[25*51+25] = 100;
+  send();
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::RUNNING);
+  grid.data[25*51+25] = 0;
+  send();
+  EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::SUCCESS);
+  EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
 }

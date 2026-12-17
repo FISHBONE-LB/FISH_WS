@@ -89,3 +89,51 @@ def test_historical_color_overlay_is_cleared_and_ignores_queued_old_clouds():
     assert [f.name for f in out.fields] == ['x','y','z','intensity']
     EnvironmentTerrainDisplay.on_cloud(node, PointCloud2())
     assert node.output.publish.call_count == 1
+
+
+def test_merged_wall_is_unknown_except_for_measured_occupancy_and_restores():
+    node, source = fixture()
+    node.localized = node.wall_enabled = True
+    source.data = [0, 100, -1, 0]
+    geometry = np.array([[1.21, .02, 0., 0., 0., 0., .4],
+                         [1.25, .02, 0., 0., 0., 0., .4],
+                         [1.30, .02, 0., 0., 0., 0., .4],
+                         [1.25, .02, 1., 0., 0., 0., .4]])
+    node.geometry_snapshot = lambda: geometry
+    node.merged_wall_mask = lambda _: np.array([True, True, True, False])
+    RememberedObstacles.publish_maps(node, force=True)
+    out = node.map_publishers['local'].publish.call_args.args[0]
+    assert list(out.data)[:4] == [-1, 100, 100, 100]
+    node.merged_wall_mask = lambda _: None
+    node.occupancy_revision += 1
+    RememberedObstacles.publish_maps(node, force=True)
+    out = node.map_publishers['local'].publish.call_args.args[0]
+    assert list(out.data)[:4] == [100, 100, 100, 100]
+    assert list(source.data) == [0, 100, -1, 0]
+
+
+def test_wall_projection_metadata_and_unmodified_collision_snapshot():
+    node, source = fixture()
+    node.localized = node.wall_enabled = True
+    node.stamp = source.header.stamp
+    node.points_cache_key = None
+    node.points_pub = Mock()
+    node.display_cells_pub = Mock()
+    node.display_cells_pub.get_subscription_count.return_value = 1
+    node.memory.resolution = .05
+    node.motion = Mock()
+    node.walls = Mock()
+    node.walls.merged_keys.return_value = {(20, -1)}
+    node.merged_wall_mask = lambda rows: RememberedObstacles.merged_wall_mask(node, rows)
+    node.geometry_snapshot = lambda: np.array([[1.025, -.025, 1., 0., 0., .15, .25],
+                                               [.825, -.025, 5., 0., 0., .15, .25]])
+    RememberedObstacles.publish_display_cells(node)
+    cloud = node.display_cells_pub.publish.call_args.args[0]
+    assert cloud.point_step == 20 and cloud.row_step == len(cloud.data) == 40
+    assert cloud.fields[-1].name == 'merged_wall'
+    assert list(np.frombuffer(cloud.data,dtype='<f4').reshape(-1,5)[:,4]) == [1., 0.]
+    RememberedObstacles.publish_points(node)
+    protected = node.points_pub.publish.call_args.args[0]
+    assert protected.width == 2 and protected.point_step == 12
+    np.testing.assert_allclose(np.frombuffer(protected.data,dtype='<f4').reshape(-1,3)[:,0],
+                               [1.025,.825])

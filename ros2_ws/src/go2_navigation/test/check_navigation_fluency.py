@@ -39,6 +39,12 @@ from go2_navigation.safety_geometry import configured_protection
 import yaml
 
 
+if '--unitree-pole' in sys.argv:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'go2_lio_navigation/test'))
+    from check_unitree_navigation_ros import native_cloud
+    from go2_perception.unitree_cloud import ROTATION, TRANSLATION
+
+
 class World(Node):
     def __init__(self):
         super().__init__('navigation_fluency_world')
@@ -50,6 +56,7 @@ class World(Node):
         self.rear_floor_enabled = False
         self.rear_floor_corrupt = False
         self.scan_extra = []
+        self.crossing = None
         self.yaw_gait_deadband = 0.
         self.unexecuted_yaw_direction = 0.
         self.points = np.empty((0, 2))
@@ -58,6 +65,10 @@ class World(Node):
         self.tf = TransformBroadcaster(self)
         self.odom = self.create_publisher(Odometry, '/odom', 1)
         self.scan = self.create_publisher(LaserScan, '/scan_safety', qos_profile_sensor_data)
+        self.unitree = '--unitree-pole' in sys.argv
+        if self.unitree:
+            self.native = self.create_publisher(PointCloud2, '/utlidar/cloud', qos_profile_sensor_data)
+            self.body = self.create_publisher(PointCloud2, '/utlidar/cloud_base', qos_profile_sensor_data)
         self.raw_cloud = self.create_publisher(PointCloud2, '/livox/lidar', qos_profile_sensor_data)
         self.memory = (None if '--no-memory' in sys.argv else self.create_publisher(
             PointCloud2, '/safety/remembered_obstacles', qos_profile_sensor_data))
@@ -165,6 +176,16 @@ class World(Node):
                     'Synthetic body intersects a wall', self.x, self.y, self.yaw)
                 indices = np.rint((np.arctan2(by, bx) + math.pi) / scan.angle_increment).astype(int)
                 np.minimum.at(ranges, np.clip(indices, 0, 1440), np.hypot(bx, by))
+            if self.unitree:
+                # Same visible post in the independent L1 input and the scan.
+                # Distant returns provide enough factory correspondences.
+                body = np.array([(3., y, 0.) for y in np.linspace(-1., 1., 64)])
+                if len(self.points):
+                    body = np.vstack((body, np.column_stack((bx, by, np.zeros(len(bx))))))
+                times = np.linspace(0., .06, len(body))
+                self.native.publish(native_cloud(stamp, 'utlidar_lidar',
+                                                 (body - TRANSLATION) @ ROTATION, times))
+                self.body.publish(native_cloud(stamp, 'base_link', body, times))
             if not self.rear_scan_enabled:
                 angles=scan.angle_min+np.arange(len(ranges))*scan.angle_increment
                 ranges[np.cos(angles)<-math.cos(.75)]=np.nan
@@ -173,6 +194,20 @@ class World(Node):
                 i = int(round((math.atan2(y, x) + math.pi) / scan.angle_increment))
                 scan.ranges[i] = min(scan.ranges[i], math.hypot(x, y))
             floor = np.full(len(ranges), np.nan)
+            if self.crossing:
+                start, x, side, lateral = self.crossing
+                dx = x - self.x
+                for offset in (-.08, -.04, 0., .04, .08):
+                    dy = side * (lateral - .80 * (now - start)) + offset - self.y
+                    bx = math.cos(self.yaw) * dx + math.sin(self.yaw) * dy
+                    by = -math.sin(self.yaw) * dx + math.cos(self.yaw) * dy
+                    assert (bx > self.front or bx < -self.rear or abs(by) > self.half_width), (
+                        'Synthetic body intersects crossing', bx, by)
+                    i = round((math.atan2(by, bx) + math.pi) / scan.angle_increment)
+                    distance = math.hypot(bx, by)
+                    if distance < scan.ranges[i]:
+                        scan.ranges[i] = distance
+                        floor[i] = .55
             if self.rear_floor_enabled:
                 angles = scan.angle_min + np.arange(len(ranges))*scan.angle_increment
                 # Synthetic measured floor endpoints in the same scan. Do not
@@ -219,6 +254,93 @@ class World(Node):
         handle = future.result()
         assert handle.accepted
         return handle.get_result_async()
+
+
+def check_unitree_pole(world, log_dir):
+    metrics = []
+    for side in (-1., 1.):
+        world.corridor(8., yaw=0.)
+        world.points = np.array([(1.4 + .025*math.cos(a), .025*math.sin(a))
+                                 for a in np.linspace(0., 2.*math.pi, 12, endpoint=False)])
+        world.publish_map()
+        world.wait(.6)
+        first = len(world.history)
+        initial = len(world.gate_diagnostics)
+        result = world.follow(target=2.8, jitter=.32*side)
+        world.until(result.done, 18.)
+        assert result.result().status == 4, ('post arrival', world.x, world.y)
+        passing = [r for r in world.history[first:] if .65 < r[1] < 2.1]
+        assert passing and any(d.get('unitree_near_returns', 0) > 0
+                               for d in world.gate_diagnostics[initial:]), 'Missing L1 constraints'
+        speed = (passing[-1][1] - passing[0][1]) / (passing[-1][0] - passing[0][0])
+        stops = sum(abs(r[4]) < .01 and abs(r[5]) < .01 for r in passing)
+        metrics.append(dict(side=side, mean_forward_mps=speed, stopped_samples=stops))
+        print('Unitree post passage', metrics[-1], flush=True)
+        assert speed > .30 and stops == 0, metrics
+    # Front right/left post inside the independent sensor sweep but
+    # outside the yellow rectangle. A short observed retreat opens a turn.
+    for side in (-1., 1.):
+        yaw = side * 1.8
+        world.corridor(8., yaw=yaw)
+        c, s = math.cos(yaw), math.sin(yaw)
+        world.points = np.array([[.406*c - side*.116*s, .406*s + side*.116*c]])
+        world.rear_floor_enabled = True
+        world.yaw_gait_deadband = .30
+        world.publish_map()
+        world.wait(.6)
+        first = len(world.history)
+        start = time.monotonic()
+        result = world.follow(target=1.6)
+        world.until(result.done, 18.)
+        assert result.result().status == 4, ('turn by post', world.x, world.y, world.yaw)
+        rows = world.history[first:]
+        moving = next(i for i, r in enumerate(rows) if abs(r[4]) > .10 or abs(r[5]) > .30)
+        assert rows[moving][4] < -.10, ('first clear stage must retreat', rows[moving])
+        pivot = next(r for r in rows if -side*r[5] > .30 and abs(r[4]) < .05)
+        assert pivot[0] - start < 2.5, ('slow turn onset', pivot[0] - start)
+        metrics.append(dict(side=side, pivot_start_s=pivot[0] - start,
+                            retreat_m=math.hypot(pivot[1], pivot[2])))
+        print('Unitree post turn', metrics[-1], flush=True)
+    (log_dir / 'unitree_pole.json').write_text(json.dumps(metrics, indent=2) + '\n')
+
+
+def check_crossing_steering(world):
+    # Room to pass behind on either side, then a late conflict in which
+    # existing near-field braking must remain available.
+    scenarios = [('left', 1., 1.60, 1.), ('right', -1., 1.60, 1.), ('late', 1., 1.45, 1.20)]
+    for name, side, ahead, lateral in scenarios:
+        world.corridor(8., yaw=0.)
+        world.wait(.4)
+        result = world.follow(target=4.)
+        world.until(lambda: world.x > .85 and world.command.linear.x > .80, 5.)
+        start = time.monotonic()
+        world.crossing = (start, world.x + ahead, side, lateral)
+        before = len(world.trajectory_diagnostics)
+        world.wait(2.4)
+        world.crossing = None
+        rows = [r for r in world.history if r[0] >= start]
+        turns = [r for r in rows if abs(r[5]) > .12]
+        assert any(d.get('crossing_active') and d.get('crossing_options', 0) > 0
+                   for d in world.trajectory_diagnostics[before:]), name
+        assert turns and turns[0][0] - start < .6 and turns[0][4] >= .75, (name, turns[:1])
+        assert turns[0][5] * side > 0., 'Must steer behind the crossing'
+        # Integrate using actual packet intervals, including event-driven stops.
+        dt = np.diff([r[0] for r in rows])
+        speeds = np.array([r[4] for r in rows])
+        metrics = dict(turn_s=turns[0][0] - start, turn_mps=turns[0][4],
+                       min_mps=speeds.min(), mean_mps=np.average(speeds[:-1], weights=dt),
+                       stopped_s=dt[speeds[:-1] < .01].sum())
+        print('Crossing', name, json.dumps({k: round(v, 3) for k, v in metrics.items()}),
+              flush=True)
+        if name != 'late':
+            assert speeds.min() >= .22 - 1.e-5, (name, metrics)
+        world.until(result.done, 10.)
+        assert result.result().status == 4
+        route = [r for r in world.history if r[0] >= start]
+        assert max(abs(r[3]) for r in route) < math.pi / 2, 'Loop during crossing'
+        assert min(np.diff([r[1] for r in route])) >= -1.e-4, 'Lost forward progress'
+        print('PASS crossing', name, 'goal reached in %.3f s' % (time.monotonic() - start),
+              flush=True)
 
 
 def check_smooth_caution(world, log_dir):
@@ -448,6 +570,7 @@ def main():
     front, rear, width = configured_protection()
     config['controller_server']['ros__parameters']['FollowPath'].update({
         'execution_safety.enabled': True,
+        'execution_safety.unitree_constraints_required': '--unitree-pole' in sys.argv,
         'execution_safety.memory_required': '--no-memory' not in sys.argv,
         'execution_safety.body_front': front,
         'execution_safety.body_rear': rear,
@@ -457,7 +580,7 @@ def main():
         # exercising the narrower, physically impassable corridor below.
         'corridor_max_width': .55,
     })
-    if any(flag in sys.argv for flag in ('--turn-continuity','--corridor-fluency','--local-trap','--smooth-caution','--observed-rear','--multistage-turn')):
+    if any(flag in sys.argv for flag in ('--unitree-pole','--turn-continuity','--corridor-fluency','--local-trap','--smooth-caution','--observed-rear','--multistage-turn')):
         config['controller_server']['ros__parameters']['FollowPath'].update(
             corridor_max_width=.70, debug_trajectory_details=False)
     log_dir = root / 'reports' / ('navigation_fluency_' + time.strftime('%Y%m%d_%H%M%S'))
@@ -482,6 +605,8 @@ def main():
                 ('gate', ['/usr/bin/python3', str(root / 'ros2_ws/src/go2_lio_navigation/scripts/scan_safety_gate.py'),
                           '--ros-args', '-p', 'memory_required:=false']),
             ]
+            if world.unitree:
+                commands[-1][1].extend(['-p', 'lidar_source:=unitree'])
             for label, command in commands:
                 log = (log_dir / (label + '.log')).open('w')
                 logs.append(log)
@@ -492,6 +617,12 @@ def main():
                 world.lifecycle(name, Transition.TRANSITION_ACTIVATE)
             world.until(world.action.server_is_ready)
             world.wait(.5)
+            if world.unitree:
+                check_unitree_pole(world, log_dir)
+                return
+            if '--crossing-steering' in sys.argv:
+                check_crossing_steering(world)
+                return
             if '--multistage-turn' in sys.argv:
                 check_multistage_turn(world,log_dir)
                 return
