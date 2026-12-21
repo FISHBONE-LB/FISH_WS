@@ -113,6 +113,97 @@ class CrossingTests(unittest.TestCase):
 
 
 class ReactiveSafetyTests(unittest.TestCase):
+    def test_pivot_does_not_pair_two_reobserved_static_edges(self):
+        # Model a missed near edge while both stationary edges are seen
+        # before and after the miss. Their separation / dt is 4.395 m/s.
+        def pivot(*, near=True, far=True, missing_pose=False, height=.25):
+            guard = module.ClosingApproach(.30)
+            for i in range(4):
+                yaw = (i-3)*.05
+                c, s = math.cos(yaw), math.sin(yaw)
+                points = []
+                if i < 3 or far:
+                    points.append((.853, .01))
+                if (near and i < 2) or i == 3:
+                    points.append((.56, .02))
+                points = [(c*x+s*y, -s*x+c*y) for x, y in points]
+                pose = None if missing_pose and i == 1 else (0., 0., yaw)
+                guard.observe(points, 10.+i/15, (0.,0.,.75), pose,
+                              [height if i < 2 else .25]*len(points))
+            return guard
+
+        guard = pivot()
+        self.assertEqual(guard.closing, 0.)
+        self.assertEqual(guard.braking_scale(0.,0.,.75,10.26,.30,.175), 1.)
+        self.assertLess(guard.scale(.5,10.26,path_half_width=.175), 1.)
+        for options in (dict(near=False), dict(far=False), dict(missing_pose=True),
+                        dict(height=.45)):
+            with self.subTest(options=options):
+                guard = pivot(**options)
+                self.assertGreater(guard.closing, 4.)
+                self.assertEqual(guard.braking_scale(0.,0.,.75,10.26,.30,.175), 0.)
+
+    def test_side_pass_field_samples_keep_the_exact_reduced_speed(self):
+        # Dec 17, 21:15:22. Reconstruct the two limiting endpoints, not
+        # the rest of the scene (the field log has no complete point cloud).
+        for vx, yaw, cap, x, y, age, plan, measured, expected in (
+                (.731, -.250, .770, .701, .050, .070, (.900, 0., -.326), (.319, 0., -.122), .209),
+                (.700, -.172, .835, .732, .109, .076, (.700, 0., -.100), (.181, 0., -.196), .215)):
+            requested = (vx*cap, 0., yaw*cap)
+            guard = module.ClosingApproach(.30)
+            guard.observe([(x, y)], 0.)
+            ratio = guard.scale(requested[0], age, 0., requested[2], .175)
+            speed = ratio*requested[0]
+            self.assertAlmostEqual(speed, expected, delta=.001)
+            self.assertLess(ratio, .75)
+            self.assertEqual(braking_speed_scale(guard.points, *requested, .30, .175, age), 1.)
+            self.assertEqual(guard.braking_scale(speed, 0., ratio*requested[2],
+                                                 age, .30, .175), 1.)
+            window = module.GaitTransitionWindow()
+            for t in np.arange(0., .20, .02):
+                window.eligible(.4, t, True, .4)
+            allow = window.turning_away(speed, y, requested, plan, (.4, 0., -.1), measured)
+            self.assertTrue(window.eligible(speed, .20, allow, .4))
+            self.assertTrue(window.eligible(speed, .26, allow, speed))
+            self.assertFalse(window.eligible(speed, .33, allow, speed))
+
+    def test_s_bend_preserves_walking_history_across_yaw_reversal(self):
+        window = module.GaitTransitionWindow()
+        previous = .277
+        for i, speed in enumerate((.242, .258, .269, .272, .229, .241, .246, .246, .243)):
+            self.assertFalse(window.eligible(speed, .02*i, True, previous, allow_dip=False))
+            previous = speed
+        allow = window.turning_away(.219, -.111, (.467, 0., .129), (.60, 0., .423),
+                                    (.243, 0., .049), (.246, 0., .030))
+        self.assertTrue(window.eligible(.219, .18, True, previous, allow_dip=allow))
+        self.assertFalse(window.eligible(.219, .20, True, .219, allow_dip=False))
+        self.assertFalse(window.armed)
+
+    def test_strong_dip_requires_established_steering_away(self):
+        for side in (-1., 1.):
+            window = module.GaitTransitionWindow()
+            turn = (.55, 0., -.17*side)
+            def allowed(speed=.21, y=.07*side, requested=turn, planned=turn,
+                        previous=turn, measured=turn):
+                return window.turning_away(speed, y, requested, planned, previous, measured)
+            self.assertFalse(allowed())
+            for t in np.arange(0., .20, .02):
+                window.eligible(.4, t, True, .4)
+            self.assertTrue(allowed())
+            self.assertFalse(allowed(speed=.19))
+            self.assertFalse(allowed(y=.01*side))
+            self.assertFalse(allowed(y=-.07*side))
+            self.assertFalse(allowed(previous=(.4, 0., 0.)))
+            self.assertFalse(allowed(measured=(.4, 0., .2*side)))
+            self.assertFalse(allowed(measured=(0., 0., -.2*side)))
+            self.assertFalse(allowed(requested=(.4, 0., .2*side)))
+            self.assertFalse(allowed(planned=(.4, 0., .2*side)))
+            self.assertFalse(allowed(planned=(.4, 0., math.nan)))
+            self.assertFalse(allowed(planned=(0., 0., -.2*side)))
+            self.assertTrue(window.eligible(.21, .20, allowed(), .4))
+            self.assertFalse(window.eligible(.21, .22, False, .21))
+            self.assertFalse(allowed())
+
     def test_checked_alternate_keeps_requested_curve_without_amplification(self):
         for sign in (-1.,1.):
             requested=(.40,0.,sign*.60)
@@ -166,6 +257,23 @@ class ReactiveSafetyTests(unittest.TestCase):
         self.assertFalse(evidence.observe(1.15, plan, (-.1,0.,0.), plan_blocked=True))
         self.assertFalse(evidence.observe(1.16, plan, ramp))
         self.assertTrue(evidence.observe(1.2, plan, ramp, plan_blocked=True))
+
+    def test_field_interruptions_match_only_independently_blocked_forward_plans(self):
+        stops = [(1.856439, (.7, 0., 0.), (.272, 0., -.080)),
+                 (2.050918, (.7, 0., .141), (.442, 0., 0.)),
+                 (2.505156, (.7, 0., 0.), (.7, 0., 0.))]
+        evidence = module.RejectedGaitEvidence()
+        self.assertEqual([evidence.observe(*row, plan_blocked=True) for row in stops],
+                         [False, True, False])
+        evidence = module.RejectedGaitEvidence()
+        self.assertFalse(evidence.observe(*stops[0], plan_blocked=True))
+        self.assertFalse(evidence.observe(*stops[1]))  # New plan already clears the post.
+        self.assertFalse(evidence.observe(*stops[2]))
+        for yaw, next_yaw in ((0., .3), (-.07, .07), (.5, .64)):
+            evidence = module.RejectedGaitEvidence()
+            first, second = (.7, 0., yaw), (.7, 0., next_yaw)
+            self.assertFalse(evidence.observe(1., first, first))
+            self.assertFalse(evidence.observe(1.1, second, second))
 
     def test_checked_gait_dip_is_bounded_and_cannot_rearm_on_chatter(self):
         window=module.GaitTransitionWindow()
@@ -618,6 +726,19 @@ class ReactiveSafetyTests(unittest.TestCase):
         self.assertFalse(hold.allows(True, True, 1.10, observed=False))
         self.assertFalse(hold.allows(True, True, 1.20))
         self.assertTrue(hold.allows(True, True, 1.30))
+
+    def test_moving_pivot_veto_survives_short_clearance_and_scan_gap(self):
+        hold = module.ClearanceRecoveryHold()
+        hold.block(minimum_clear=.18)
+        for stamp in (1., 1.067, 1.134, 1.134, 1.35, 1.417):
+            self.assertFalse(hold.allows(True, True, stamp))
+        self.assertFalse(hold.allows(True, False, 1.48))
+        for stamp in (1.55, 1.617, 1.684):
+            self.assertFalse(hold.allows(True, True, stamp))
+        self.assertTrue(hold.allows(True, True, 1.75))
+        hold.block()
+        self.assertFalse(hold.allows(True, True, 1.82))
+        self.assertTrue(hold.allows(True, True, 1.93))
 
 
 if __name__ == '__main__': unittest.main()

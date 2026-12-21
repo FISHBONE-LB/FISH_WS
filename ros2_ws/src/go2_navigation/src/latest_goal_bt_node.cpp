@@ -391,12 +391,26 @@ public:
       BT::InputPort<double>("width"), BT::InputPort<double>("offset"),
       BT::InputPort<bool>("check_heading", false, "Check one proposed final footprint"),
       BT::InputPort<nav_msgs::msg::Path>("arrival_path"),
-      BT::InputPort<bool>("wait_if_blocked", false, "Wait up to one second for confirmed clearance")};
+      BT::InputPort<bool>("wait_if_blocked", false, "Wait for confirmed clearance"),
+      BT::InputPort<Pose>("reserve_for", "Original click with a dedicated clearance budget")};
   }
 
   BT::NodeStatus onStart() override
   {
-    deadline_ = planningTime() + 1.;
+    reserve_ = config().input_ports.count("reserve_for") != 0;
+    if (reserve_) {
+      Pose request;
+      if (!getInput("reserve_for", request) || request.header.frame_id.empty()) {
+        return BT::NodeStatus::FAILURE;
+      }
+      // The anchored pose loses its timestamp. Key the extra wait to the
+      // original request so replanning cannot repeatedly renew the budget.
+      if (request != request_) {
+        request_ = request;
+        remaining_ = 4.;
+      }
+    }
+    deadline_ = planningTime() + (reserve_ ? remaining_ : 1.);
     return evaluate();
   }
 
@@ -437,6 +451,12 @@ private:
     }
     // Handle this wait locally. Cancelling Nav2's asynchronous Wait action
     // on an early clearance can stall the BT waiting for its action result.
+    if (reserve_) {
+      remaining_ = std::max(0., deadline_ - now);
+      // Return control to the ordinary bounded recovery on timeout.
+      // Only a fresh grid can wake this retry early.
+      if (remaining_ <= 0.) {return BT::NodeStatus::FAILURE;}
+    }
     if (wake && now >= deadline_) {return BT::NodeStatus::SUCCESS;}
     if (fresh && blocked(e.grid, goal, length, width, offset)) {
       // The desktop reads this node's /rosout message during bounded
@@ -509,6 +529,9 @@ private:
   }
   rclcpp::Logger logger_;
   double deadline_ = 0.;
+  Pose request_;
+  bool reserve_ = false;
+  double remaining_ = 0.;
   std::shared_ptr<Evidence> evidence_;
 };
 

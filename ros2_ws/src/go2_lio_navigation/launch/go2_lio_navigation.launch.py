@@ -289,7 +289,9 @@ def launch_stack(context):
         output="screen",
         condition=IfCondition(LaunchConfiguration("enable_terrain")),
         parameters=[terrain_config, {"use_sim_time": use_sim_time,
-                                     "ray_origin_frame": sensor_frame if unitree else ""}],
+                                     "ray_origin_frame": sensor_frame if unitree else "",
+                                     "ground_plane_topic": "/perception/deskewed_ground_plane"
+                                     if unitree else ""}],
     )
     environment = Node(
         package="go2_lio_navigation",

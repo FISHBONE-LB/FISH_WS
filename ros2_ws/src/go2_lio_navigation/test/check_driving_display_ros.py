@@ -13,6 +13,8 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py.point_cloud2 import create_cloud, read_points
 from std_msgs.msg import Bool, Header
+from geometry_msgs.msg import TransformStamped
+from tf2_ros import StaticTransformBroadcaster
 
 
 def main():
@@ -23,6 +25,11 @@ def main():
     latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
     valid = node.create_publisher(Bool, '/lio/localization_valid', latched)
     reference = node.create_publisher(PointCloud2, '/mapping/historical_structure', latched)
+    cells = node.create_publisher(PointCloud2, '/visualization/confirmed_obstacle_cells', 1)
+    static_tf = StaticTransformBroadcaster(node)
+    transform = TransformStamped(header=Header(frame_id='map'), child_frame_id='odom_lio')
+    transform.transform.rotation.w = 1.
+    static_tf.sendTransform(transform)
     received = []
     distant={'_medium':[],'_far':[]}
     node.create_subscription(PointCloud2, '/visualization/standalone_structure_voxels',
@@ -71,6 +78,22 @@ def main():
         for history,size,z in ((received,.08,-.35),(distant['_medium'],.16,-.20),
                                (distant['_far'],.32,.10)):
             np.testing.assert_allclose(read_points(history[-1])['z']+size/2,z,atol=1.e-6)
+        # The latched map does not need to change for a wall merge to
+        # appear or be withdrawn. The post and upper ledge must stay.
+        wall = np.array([[1.025,.025,.20,.20,.08],[1.025,.025,.55,.55,.08],
+                         [.825,.025,.20,.20,.08],[.425,.375,.30,.30,.08]],dtype=np.float32)
+        reference.publish(create_cloud(Header(frame_id='map'),fields,wall))
+        until(lambda:received[-1].width==4 and cells.get_subscription_count()>0)
+        original = bytes(received[-1].data)
+        cell_fields = [PointField(name=n,offset=i*4,datatype=7,count=1)
+                       for i,n in enumerate(('x','y','z_min','z_max','merged_wall'))]
+        header=Header(frame_id='odom_lio', stamp=node.get_clock().now().to_msg())
+        cells.publish(create_cloud(header,cell_fields,[[1.025,.025,.15,.25,1.]]))
+        until(lambda:received[-1].width==3)
+        np.testing.assert_allclose(sorted(read_points(received[-1])['z']+.04),[.20,.30,.55],atol=1.e-6)
+        until(lambda:received[-1].width==4)
+        assert bytes(received[-1].data)==original
+        print('PASS latched wall projection, post and ledge retained, exact restoration on expiry',flush=True)
         reference.publish(create_cloud(Header(frame_id='map'),fields,[]))
         until(lambda:received[-1].width==0 and all(v[-1].width==0 for v in distant.values()))
         print('PASS unified 3-D ground/structure cloud, supported duplicate merge, '

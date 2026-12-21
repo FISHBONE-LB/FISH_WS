@@ -6,6 +6,7 @@ from rclpy.time import Time
 from sensor_msgs.msg import PointField
 from sensor_msgs_py.point_cloud2 import create_cloud, dtype_from_fields, read_points
 from std_msgs.msg import Header
+from tf2_ros import TransformException
 
 
 STRUCTURE_SIZE = .08
@@ -48,9 +49,13 @@ def reference_voxel_indices(points, size=STRUCTURE_SIZE, limit=16000, vertical_s
     return cells, indices
 
 
-def height_voxels(header, points, heights, size, limit):
+def height_voxels(header, points, heights, size, limit, *, measured_xy=False):
     cells, indices = reference_voxel_indices(points, size, limit)
     centers = (cells.astype(np.float32) + .5) * size
+    if measured_xy:
+        # Keep voxel keys for deduplication only. A wall straddling a cell
+        # edge should not gain a full voxel of thickness from XY rounding.
+        centers[:, :2] = points[indices, :2]
     # RViz centres its boxes. Align their top surfaces with the measured Z.
     centers[:, 2] = points[indices, 2] - size / 2
     display = np.empty(len(centers), dtype=dtype_from_fields(FIELDS))
@@ -290,13 +295,73 @@ def flat_reference_display(points,heights):
     return points[keep],heights[keep],keep
 
 
-def historical_layers(message):
+def projected_history(data, cells, transform):
+    """Coalesce only the measured XYZ portion of a registered old wall cell."""
+    if not len(cells) or not len(data):
+        return data
+    # Match in odometry BEFORE flattening or quantising the historical view.
+    # Keep the floor, unclassified geometry and all other height bands.
+    candidates = np.flatnonzero(np.isfinite(data[:, 3]) & (data[:, 3] >= .10))
+    points = data[candidates, :3]
+    q, p = transform.rotation, transform.translation
+    axis = np.array([q.x, q.y, q.z])
+    cross = np.cross(axis, points)
+    points = points + 2 * (q.w * cross + np.cross(axis, cross)) + [p.x, p.y, p.z]
+    keys = xy_keys(np.vstack((cells[:, :2], points[:, :2])), .05)
+    occupied, lookup = np.unique(keys[:len(cells)], return_index=True)
+    wanted = keys[len(cells):]
+    idx = np.minimum(np.searchsorted(occupied, wanted), len(occupied)-1)
+    bounds = cells[lookup[idx]]
+    duplicate = ((occupied[idx] == wanted) & (points[:, 2] >= bounds[:, 2] - .001) &
+                 (points[:, 2] <= bounds[:, 3] + .001))
+    keep = np.ones(len(data), dtype=bool)
+    keep[candidates[duplicate]] = False
+    return data[keep]
+
+
+class WallHistoryView:
+    """Re-render the original latched cloud when a reversible merge changes."""
+    def __init__(self):
+        self.source = None
+        self.key = None
+
+    def update(self, message, memory, now, buffer):
+        if message is not None:
+            self.source = message
+        if self.source is None:
+            return None
+        projection = None
+        key = None
+        if (memory is not None and memory.header.frame_id == 'odom_lio' and
+                memory.width and any(f.name == 'merged_wall' for f in memory.fields) and
+                -.05 <= (now.nanoseconds-Time.from_msg(memory.header.stamp).nanoseconds)/1.e9 <= .4):
+            try:
+                tf = buffer.lookup_transform('odom_lio', self.source.header.frame_id, Time())
+                stamp = Time.from_msg(tf.header.stamp)
+                if not stamp.nanoseconds or abs(now.nanoseconds-stamp.nanoseconds) <= 400_000_000:
+                    rows = cloud_coordinates(memory, ('x','y','z_min','z_max','merged_wall'))
+                    cells = rows[(rows[:, 4] == 1.) & np.isfinite(rows).all(axis=1), :4]
+                    if len(cells):
+                        projection = (cells, tf.transform)
+                        key = (cells.tobytes(), tf.transform)
+            except TransformException:
+                pass  # Restore the original view when the frames cannot be related.
+        if message is None and key == self.key:
+            return None
+        layers = historical_layers(self.source, projection)
+        self.key = key
+        return layers
+
+
+def historical_layers(message, projection=None):
     """Three disjoint 3-D detail levels; old publishers remain supported."""
     if not any(f.name=='display_size' for f in message.fields):
         first=historical_voxels(message)
         return [first]+[height_voxels(message.header,np.empty((0,3)),np.empty(0),s,0)
                         for s in STRUCTURE_LOD_SIZES[1:]]
     data=cloud_coordinates(message,('x','y','z','height_above_ground','display_size'))
+    if projection is not None:
+        data = projected_history(data, *projection)
     points,heights,keep=flat_reference_display(data[:,:3],data[:,3])
     data=data[keep].copy();data[:,:3]=points;data[:,3]=heights
     layers=[]
@@ -336,7 +401,7 @@ def live_samples(message, ground, transform):
 def live_voxels(message, ground, transform):
     points, heights = live_samples(message, ground, transform)
     header = Header(stamp=message.header.stamp, frame_id='odom_lio')
-    return height_voxels(header, points, heights, LIVE_SIZE, 1800)
+    return height_voxels(header, points, heights, LIVE_SIZE, 1800, measured_xy=True)
 
 
 class RollingLiveVoxels:
@@ -414,7 +479,7 @@ class RollingLiveVoxels:
         visible = self._retain(recent, stamp)
         samples = np.concatenate((recent, visible))
         header = Header(stamp=message.header.stamp, frame_id='odom_lio')
-        return height_voxels(header, samples[:, :3], samples[:, 3], LIVE_SIZE, 6000)
+        return height_voxels(header, samples[:, :3], samples[:, 3], LIVE_SIZE, 6000, measured_xy=True)
 
     def expire(self, now, force=False):
         if self.last_stamp is None or (not force and

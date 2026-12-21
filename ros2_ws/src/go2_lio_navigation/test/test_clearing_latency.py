@@ -92,6 +92,48 @@ class ClearingLatencyTests(unittest.TestCase):
                 self.assertEqual(node.stale_clearing_results,1)
                 node.publish_maps.assert_not_called()
 
+    def test_short_localization_loss_discards_old_clear_and_waits_for_new_scan(self):
+        node = self.fixture()
+        node.pose, node.stamp = (0.,0.,0.), PointCloud2().header.stamp
+        node.pending = deque([object()])
+        node.processed.append((object(), node.pose))
+        node.full_poses, node.pose_order = {(9, 0): object()}, deque([(9, 0)])
+        node.deferred_reference_clears = deque([object()])
+        node.walls, node.publish_display_cells = Mock(), Mock()
+        node.body_frame, node.received_scans, node.process = 'body', 0, Mock()
+        key, cell = next(iter(node.memory.cells.items()))
+        node.memory.cells[key] = (*cell[:3], 9., 7, *cell[5:])
+        snapshot = node.memory.cells.copy()
+        job = node.clearing = Future()
+        job.set_running_or_notify_cancel()
+        node.clearing_context, node.clearing_keys = (snapshot, 9.95), [key]
+        RememberedObstacles.on_localization_valid(node, SimpleNamespace(data=False))
+        stale = PointCloud2()
+        stale.header.frame_id, stale.header.stamp.sec = 'body', 10
+        RememberedObstacles.on_scan(node, stale)
+        node.now = 10.1
+        RememberedObstacles.on_localization_valid(node, SimpleNamespace(data=True))
+        job.set_result(((np.array([0]), np.array([[9.,8.]]), np.array([True])), 120.))
+        RememberedObstacles.update_clearing(node)
+        self.assertEqual(node.memory.cells, {key: cell})
+        node.publish_clear_volumes.assert_not_called()
+        self.assertIsNone(node.pose)
+        self.assertIsNone(node.stamp)
+        RememberedObstacles.on_scan(node, stale)
+        node.frame, node.received_poses = 'odom_lio', 0
+        stale_pose = SimpleNamespace(child_frame_id='body',
+            header=SimpleNamespace(frame_id=node.frame, stamp=stale.header.stamp))
+        RememberedObstacles.on_full_pose(node, stale_pose)
+        self.assertFalse(node.pending or node.processed or node.full_poses or node.pose_order)
+        self.assertFalse(node.deferred_reference_clears)
+        fresh = PointCloud2()
+        fresh.header.frame_id, fresh.header.stamp.sec = 'body', 10
+        fresh.header.stamp.nanosec = 110000000
+        node.now = 10.2
+        RememberedObstacles.on_localization_valid(node, SimpleNamespace(data=True))
+        RememberedObstacles.on_scan(node, fresh)
+        self.assertEqual(list(node.pending), [fresh])
+
     def test_dispatch_gap_with_continuous_scans_keeps_confirmation_progress(self):
         for sensor_gap in (False,True):
             with self.subTest(sensor_gap=sensor_gap):

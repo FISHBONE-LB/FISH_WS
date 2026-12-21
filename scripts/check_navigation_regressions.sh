@@ -52,6 +52,7 @@ fi
 if [[ -n "${GO2_NAV_BUILD_BASE:-}" ]]; then
   navigation_native_build="${GO2_NAV_BUILD_BASE}/go2_navigation"
 fi
+run_check terrain_grid env ROS_DOMAIN_ID=91 /usr/bin/python3 ros2_ws/src/go2_lio_navigation/test/check_terrain_grid_ros.py
 run_check navigation_native ctest --test-dir "${navigation_native_build}" --output-on-failure
 run_check native_turn_feedback env ROS_DOMAIN_ID=86 "${navigation_native_build}/test_gait_safety_critic" --gtest_filter=GaitSafetyCritics.PureTurnCommitmentSurvivesReplansAndYieldsToAnActualBlockedSide
 run_check supervision /usr/bin/python3 scripts/test_process_supervision.py
@@ -109,6 +110,7 @@ run_check no_memory_fluency env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go
 run_check no_memory_turn env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --no-memory --multistage-turn
 run_check corridor_fluency env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --corridor-fluency
 run_check unitree_pole env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --unitree-pole
+run_check field_walk env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --field-walk
 run_check turn_continuity env ROS_DOMAIN_ID=93 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_navigation_fluency.py --turn-continuity
 run_check smoother_transitions env ROS_DOMAIN_ID=96 /usr/bin/python3 ros2_ws/src/go2_navigation/test/check_smoother_transitions_ros.py
 if [[ -n "${audit_selected_checks}" ]]; then

@@ -39,7 +39,7 @@ from go2_navigation.safety_geometry import configured_protection
 import yaml
 
 
-if '--unitree-pole' in sys.argv:
+if '--unitree-pole' in sys.argv or '--field-walk' in sys.argv:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'go2_lio_navigation/test'))
     from check_unitree_navigation_ros import native_cloud
     from go2_perception.unitree_cloud import ROTATION, TRANSLATION
@@ -65,7 +65,7 @@ class World(Node):
         self.tf = TransformBroadcaster(self)
         self.odom = self.create_publisher(Odometry, '/odom', 1)
         self.scan = self.create_publisher(LaserScan, '/scan_safety', qos_profile_sensor_data)
-        self.unitree = '--unitree-pole' in sys.argv
+        self.unitree = '--unitree-pole' in sys.argv or '--field-walk' in sys.argv
         if self.unitree:
             self.native = self.create_publisher(PointCloud2, '/utlidar/cloud', qos_profile_sensor_data)
             self.body = self.create_publisher(PointCloud2, '/utlidar/cloud_base', qos_profile_sensor_data)
@@ -156,8 +156,11 @@ class World(Node):
                 Header(stamp=stamp, frame_id='livox_frame'),
                 [(2., 0., 0.), (2., .05, .10), (2., -.05, -.10)]))
             if self.memory is not None:
+                remembered = []
+                if '--field-walk' in sys.argv:
+                    remembered = [(float(x), float(y), .25) for x, y in self.points]
                 self.memory.publish(create_cloud_xyz32(
-                    Header(stamp=stamp, frame_id='odom_lio'), []))
+                    Header(stamp=stamp, frame_id='odom_lio'), remembered))
             if not self.scan_enabled:
                 return
             scan = LaserScan()
@@ -277,6 +280,22 @@ def check_unitree_pole(world, log_dir):
         metrics.append(dict(side=side, mean_forward_mps=speed, stopped_samples=stops))
         print('Unitree post passage', metrics[-1], flush=True)
         assert speed > .30 and stops == 0, metrics
+    if '--field-walk' in sys.argv:
+        assert world.gate_diagnostics and not world.gate_diagnostics[-1]['unitree_near_braking']
+        world.corridor(8., yaw=0.)
+        world.wait(.6)
+        first = len(world.history)
+        result = world.follow(target=3.6)
+        world.until(result.done, 15.)
+        assert result.result().status == 4
+        cruise = [r for r in world.history[first:] if .8 < r[1] < 2.5]
+        assert len(cruise) >= 40 and min(r[4] for r in cruise) >= .20
+        speed = float(np.mean([r[4] for r in cruise]))
+        lateral = max(abs(r[2]) for r in cruise)
+        assert speed >= .75 and lateral <= .04, (speed, lateral)
+        print('PASS monitor-only open cruise after post: %.3f m/s, lateral %.3f m' %
+              (speed, lateral), flush=True)
+        return
     # Front right/left post inside the independent sensor sweep but
     # outside the yellow rectangle. A short observed retreat opens a turn.
     for side in (-1., 1.):
@@ -580,7 +599,7 @@ def main():
         # exercising the narrower, physically impassable corridor below.
         'corridor_max_width': .55,
     })
-    if any(flag in sys.argv for flag in ('--unitree-pole','--turn-continuity','--corridor-fluency','--local-trap','--smooth-caution','--observed-rear','--multistage-turn')):
+    if any(flag in sys.argv for flag in ('--unitree-pole','--field-walk','--turn-continuity','--corridor-fluency','--local-trap','--smooth-caution','--observed-rear','--multistage-turn')):
         config['controller_server']['ros__parameters']['FollowPath'].update(
             corridor_max_width=.70, debug_trajectory_details=False)
     log_dir = root / 'reports' / ('navigation_fluency_' + time.strftime('%Y%m%d_%H%M%S'))
@@ -594,6 +613,7 @@ def main():
             params = Path(work) / 'nav2.yaml'
             params.write_text(yaml.safe_dump(config))
             collision = root / 'ros2_ws/src/go2_lio_navigation/config/collision_monitor.yaml'
+            gate_memory = 'true' if '--field-walk' in sys.argv else 'false'
             commands = [
                 ('controller', ['/opt/ros/humble/lib/nav2_controller/controller_server',
                                 '--ros-args', '--params-file', str(params), '-r', 'cmd_vel:=/cmd_vel_nav']),
@@ -603,10 +623,12 @@ def main():
                 ('collision', ['/opt/ros/humble/lib/nav2_collision_monitor/collision_monitor',
                                '--ros-args', '--params-file', str(collision)]),
                 ('gate', ['/usr/bin/python3', str(root / 'ros2_ws/src/go2_lio_navigation/scripts/scan_safety_gate.py'),
-                          '--ros-args', '-p', 'memory_required:=false']),
+                          '--ros-args', '-p', 'memory_required:=' + gate_memory]),
             ]
             if world.unitree:
                 commands[-1][1].extend(['-p', 'lidar_source:=unitree'])
+                if '--field-walk' in sys.argv:
+                    commands[-1][1].extend(['-p', 'unitree_near_monitor_only:=true'])
             for label, command in commands:
                 log = (log_dir / (label + '.log')).open('w')
                 logs.append(log)

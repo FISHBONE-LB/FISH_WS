@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from unitree_near_guard import ROTATION, TRANSLATION
 from go2_navigation.safety_geometry import configured_protection
 import rclpy
-from geometry_msgs.msg import TwistStamped, Twist, PolygonStamped, Point32
+from geometry_msgs.msg import PointStamped, TwistStamped, Twist, PolygonStamped, Point32
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan, PointCloud2, PointField
 from std_msgs.msg import String
@@ -57,6 +57,8 @@ def main():
         (time.monotonic(), m.header.identity.api_id)), 10)
     rejections = []
     n.create_subscription(TwistStamped, '/safety/rejected_gait', rejections.append, 10)
+    contacts = []
+    n.create_subscription(PointStamped, '/safety/interrupted_contact', contacts.append, 10)
     state = dict(raw='clear', obstacle=None, scan_enabled=True, moving_feedback=True,
                  vx=.6, vy=0., wz=0., corridor=False)
     state['unitree'] = 'clear'
@@ -91,6 +93,7 @@ def main():
         odom = Odometry(); odom.header.frame_id = 'odom'; odom.child_frame_id = 'base_link'
         odom.header.stamp = n.get_clock().now().to_msg(); odom.pose.pose.orientation.w = 1.
         odom.twist.twist.linear.x = state.get('measured_vx', 0.)
+        odom.twist.twist.angular.z = state.get('measured_wz', 0.)
         odom_pub.publish(odom)
         unitree_clouds(n.get_clock().now().to_msg())
         stamp = n.get_clock().now().to_msg()
@@ -104,7 +107,7 @@ def main():
             raw.fields = [PointField(name=k, offset=i*4, datatype=7, count=1) for i,k in enumerate(('x','y','z'))]
             raw.data = array('B', np.asarray(points, dtype='<f4').tobytes());raw_pub.publish(raw)
         if state['scan_enabled']:
-            scan = LaserScan();scan.header.frame_id = 'base_link';scan.header.stamp = stamp
+            scan = LaserScan();scan.header.frame_id = 'base_link';scan.header.stamp = odom.header.stamp
             scan.angle_min, scan.angle_max, scan.angle_increment = -1., 1., .01
             scan.range_min, scan.range_max = .05, 5.5
             scan.ranges = [math.inf]*201
@@ -127,6 +130,11 @@ def main():
                 scan.ranges[index]=math.hypot(.55,.3)
             if state.get('passing_side'):
                 scan.ranges[190] = (half_width + .40) / math.sin(.90)
+            if state.get('turn_post'):
+                gap = state.get('post_gap', .367)
+                scan.ranges[100 + 10*state['turn_post']] = (front + gap) / math.cos(.10)
+                if state.get('one_scan'):
+                    state['turn_post'] = 0
             if state['spread_contact']:
                 scan.intensities = [math.nan]*201
                 scan.intensities[100] = .15
@@ -205,8 +213,43 @@ def main():
             state.update(wz=.30)
             until(lambda: abs(diagnostics[-1]['soft_caution_target'][0]-.825)<.002)
             print('PASS 40 cm side clearance permits 0.90 m/s only during straight walking')
-            state.update(passing_side=False, measured_vx=0., vx=.6, wz=0., planned=(.6, 0.))
-            spin(.25)
+            # A post on the inside edge of the scan briefly interrupts a
+            # turn away from it. Check the actual 50 Hz output, not just the
+            # diagnostic. The second trial holds the post in the same place.
+            for side in (-1, 1):
+                yaw = -.17*side
+                state.update(passing_side=False, measured_vx=.30, measured_wz=yaw, vx=.55, wz=yaw,
+                             planned=(.55, yaw), turn_post=0, post_gap=.367)
+                until(lambda: samples[-1][1] > .50 and abs(turns[-1][1]-yaw) < .01)
+                spin(.25)
+                began = time.monotonic()
+                initial = len(contacts)
+                state.update(turn_post=side, one_scan=True)
+                until(lambda: len(contacts) > initial and
+                      any(t >= began and 0. < v < .22 for t,v in samples), .4)
+                spin(.18)
+                assert all(v > 0. for t,v in samples if t >= began), samples[-20:]
+                assert len(contacts) == initial + 1 and contacts[-1].point.y*side > .04
+                until(lambda: samples[-1][1] > .50)
+                spin(.25)
+                state.update(turn_post=side, one_scan=False)
+                until(lambda: diagnostics[-1].get('away_turn_transition'), .4)
+                until(lambda: samples[-1][1] == 0., .25)
+                stopped_index = len(samples) - 1
+                spin(.15)
+                assert all(v == 0. for _,v in samples[stopped_index:]), samples[-20:]
+                assert not diagnostics[-1]['startup_allowed'], diagnostics[-1]
+                # One centimetre farther out the full plan can be feasible
+                # momentarily on a fresh frame. Require sustained clearance
+                # before any movement, regardless of the startup diagnostic.
+                state['post_gap'] = .377
+                spin(.25)
+                assert all(v == 0. for _,v in samples[stopped_index:]), samples[-20:]
+                state['turn_post'] = 0
+            print('PASS both away turns retain one reduced sample and stop on persistent contact')
+            state.update(passing_side=False, measured_vx=0., measured_wz=0.,
+                         vx=.6, wz=0., planned=(.6, 0.))
+            ready()
             state.update(obstacle=front-.02)
             stopped('scan_inside_body')
             state.update(obstacle=None)
@@ -355,6 +398,11 @@ def main():
         state.update(planned=(.24, 0.))
         until(lambda: any(abs(m.twist.linear.x-.24)<1.e-6 and m.header.frame_id=='base_link'
                           for m in rejections), .6)
+        until(lambda: any(m.header.frame_id == 'odom' and abs(m.point.x-(front+.31)) < .001
+                          for m in contacts), .6)
+        stamps = [(m.header.stamp.sec, m.header.stamp.nanosec) for m in contacts]
+        assert len(stamps) == len(set(stamps))
+        results['interrupted_arc_hint_once_per_matched_scan'] = True
         assert samples[-1][1] == 0.
         state.update(planned=None)
         results['repeated_veto_sent_upstream_while_stopped']=True

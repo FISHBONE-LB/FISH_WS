@@ -80,6 +80,23 @@ class DrivingCloudTests(unittest.TestCase):
         np.testing.assert_array_equal(points,before)
         np.testing.assert_array_equal(keep,[True,True,True,True,False,False])
 
+    def test_live_wall_across_grid_boundary_keeps_measured_width(self):
+        plane = PoseStamped()
+        plane.pose.orientation.w = 1.
+        transform = Transform()
+        transform.rotation.w = 1.
+        fields = [PointField(name=n, offset=4*i, datatype=7, count=1)
+                  for i, n in enumerate(('x','y','z'))]
+        points = [[.799, -.12, .26], [.801, -.12, .26]]
+        scan = create_cloud(Header(frame_id='base_link'), fields, points)
+        original = bytes(scan.data)
+        for cloud in (live_voxels(scan, plane, transform),
+                      RollingLiveVoxels().update(scan, plane, transform)):
+            data = read_points(cloud)
+            np.testing.assert_allclose(sorted(data['x']), [.799, .801], atol=1.e-6)
+            np.testing.assert_allclose(data['y'], -.12, atol=1.e-6)
+        self.assertEqual(bytes(scan.data), original)
+
     def test_live_ceiling_uses_measured_ground_not_world_origin(self):
         plane=PoseStamped();plane.pose.position.z=-.35;plane.pose.orientation.w=1.
         transform=Transform();transform.rotation.w=1.;transform.translation.z=4.
@@ -327,3 +344,50 @@ class DrivingCloudTests(unittest.TestCase):
     def test_empty_display(self):
         cloud = height_voxels(Header(frame_id='map'), np.empty((0, 3)), np.empty(0), .1, 16)
         self.assertEqual(cloud.width, 0)
+
+
+class WallHistoryTests(unittest.TestCase):
+    def test_projection_matches_xyz_in_odom_before_flattening_and_is_reversible(self):
+        from types import SimpleNamespace
+        from tf2_ros import TransformException
+        from go2_navigation.driving_cloud import WallHistoryView
+
+        def cloud(t, frame, names, data):
+            fields = [PointField(name=k, offset=i*4, datatype=7, count=1)
+                      for i, k in enumerate(names)]
+            return create_cloud(Header(frame_id=frame, stamp=Time(seconds=t).to_msg()),
+                                fields, np.array(data, dtype=np.float32))
+
+        # Map -> odom translation moves the old wall to x=1.025. Retain
+        # floor, upper ledge, adjacent post and the nearer measured face.
+        source = cloud(1, 'map', ['x','y','z','height_above_ground','display_size'],
+                       [[.525,.025,0.,0.,.08], [.525,.025,.21,.21,.08],
+                        [.525,.025,.56,.56,.08], [.425,.025,.21,.21,.08],
+                        [.325,.025,.21,.21,.08]])
+        before = bytes(source.data)
+        names = ['x','y','z_min','z_max','merged_wall']
+        memory = cloud(2, 'odom_lio', names, [[1.025,.025,.18,.24,1.],
+                                              [.825,.025,.18,.24,0.]])
+        tf = Transform()
+        tf.rotation.w = 1.
+        tf.translation.x = .5
+        now = Time(seconds=2)
+        buffer = SimpleNamespace(lookup_transform=lambda *args: SimpleNamespace(
+            header=Header(stamp=now.to_msg()), transform=tf))
+        view = WallHistoryView()
+        original = view.update(source, None, now, buffer)
+        self.assertEqual(original[0].width, 5)
+        projected = view.update(None, memory, now, buffer)
+        self.assertEqual(projected[0].width, 4)
+        self.assertIsNone(view.update(None, memory, now, buffer))
+        for lost in (None, cloud(2, 'odom_lio', names, [[1.025,.025,.18,.24,0.]])):
+            restored = view.update(None, lost, now, buffer)
+            self.assertEqual(restored[0].data, original[0].data)
+            self.assertEqual(view.update(None, memory, now, buffer)[0].width, 4)
+        self.assertEqual(view.update(None, memory, Time(seconds=3), buffer)[0].width, 5)
+        self.assertEqual(view.update(None, memory, now, buffer)[0].width, 4)
+        def missing(*args):
+            raise TransformException('no map transform')
+        buffer.lookup_transform = missing
+        self.assertEqual(view.update(None, memory, now, buffer)[0].data, original[0].data)
+        self.assertEqual(bytes(source.data), before)

@@ -1,6 +1,7 @@
 """Immediate scan braking and bounded recovery after a safety intervention."""
 
 import math
+from collections import deque
 import numpy as np
 
 from turn_clearance import arc_collision_time, braking_horizon, braking_ratios, turn_is_clear
@@ -218,6 +219,41 @@ class ClosingApproach:
         self.pose = None
         self.track_heights = None
         self.crossing = CrossingPrediction()
+        self.edge_history = deque(maxlen=3)
+        self.edge_reassignments = 0
+
+    def _pivot_edges(self, points, heights, pose, dt):
+        """Short history of measured XYZ in odometry for edge correspondence."""
+        if (heights is None or pose is None or not all(map(math.isfinite, pose)) or
+                self.crossing.points):
+            self.edge_history.clear()
+            return None
+        if self.pose is None or not .025 <= dt <= .11 or math.dist(pose[:2], self.pose[:2]) > .01:
+            self.edge_history.clear()
+        c, s = math.cos(pose[2]), math.sin(pose[2])
+        rotation = np.array([[c, s], [-s, c]])
+        xy = np.asarray(points, dtype=float).reshape(-1, 2)
+        measured = np.isfinite(heights) & (heights > 0.) & (xy[:,0] > 0.) & (xy[:,0] < 1.5)
+        world = np.column_stack((xy[measured] @ rotation + pose[:2], heights[measured]))
+        history = self.edge_history
+        frames = None
+        if (len(history) == 3 and
+                .015 <= abs(math.remainder(pose[2]-self.pose[2], math.tau)) <= .18):
+            frames = (*history, world, rotation)
+        history.append(world)
+        return frames
+
+    @staticmethod
+    def _reobserved_edges(frames, pose, near, far, height):
+        # The far return still exists in this scan. Both endpoints must
+        # also have coexisted in each of the two scans preceding the miss.
+        first, second, _, current, rotation = frames
+        a, b = np.asarray([near, far]) @ rotation + pose[:2]
+        def seen(frame, xy):
+            return np.any((np.abs(frame[:,2]-height) <= .025) &
+                          (np.sum((frame[:,:2]-xy)**2, axis=1) <= .02**2))
+        return (seen(current, b) and seen(first, a) and seen(second, a)
+                and seen(first, b) and seen(second, b))
 
     def observe(self, points, stamp, ego_velocity=(0., 0., 0.), ego_pose=None, point_heights=None):
         self.points = list(points)
@@ -241,7 +277,6 @@ class ClosingApproach:
                 for px, py, old_rate in self.tracks:
                     px, py = px-vx*dt, py-vy*dt
                     previous.append((c*px+s*py, -s*px+c*py, old_rate))
-        self.pose=ego_pose
         # Batch correspondence in NumPy and fit each 5 cm surface neighborhood
         # once per frame. Re-fitting a dense patch for every individual return
         # in Python can block the scan callback far beyond its 15 Hz budget.
@@ -250,6 +285,9 @@ class ClosingApproach:
         if heights is not None and heights.shape!=(len(self.points),):
             raise ValueError('Endpoint heights must match the observed points')
         self.crossing.observe(self.points, heights, stamp, ego_pose)
+        pivot = self._pivot_edges(self.points, heights, ego_pose, dt)
+        self.pose = ego_pose
+        self.edge_reassignments = 0
         height_paired = (heights is not None and self.track_heights is not None and
                          len(self.track_heights)==len(previous))
         previous_heights = self.track_heights if height_paired else None
@@ -297,6 +335,15 @@ class ClosingApproach:
                 # A single newly close return must still trigger imminent
                 # braking without waiting for a supported surface track.
                 raw_rate = max(0., (px-x)/dt) if px-x > .03 else 0.
+                # A missed edge can otherwise borrow the speed of a different
+                # return in a pivot. Never override a fitted moving surface,
+                # an existing approach track or an unmatched new hazard.
+                if (pivot is not None and candidate is None and old_rate <= .2 and
+                        raw_rate > 1. and px-x > .08 and height_paired and
+                        abs(previous_heights[nearest[index]]-heights[index]) <= .025 and
+                        self._reobserved_edges(pivot, ego_pose, (x,y), (px,py), heights[index])):
+                    candidate = 0.
+                    self.edge_reassignments += 1
                 # Preserve tracking of an isolated thin return if its
                 # lateral correspondence is stable. Ambiguous pairs and
                 # corners cannot fall back to longitudinal nearest-point
@@ -530,8 +577,20 @@ class RejectedGaitEvidence:
                 abs(a[2]-b[2]) <= .12 and
                 (math.hypot(a[0], a[1]) < .01) == (math.hypot(b[0], b[1]) < .01))
 
+    @classmethod
+    def same_attempt(cls, a, b):
+        if cls.matches(a, b):
+            return True
+        # A straight sample and its adjacent shallow steering sample can
+        # strike the same post during acceleration. Only join plans already
+        # vetoed on separate scans. Never relax the plan vs smoother check.
+        return (min(a[0], b[0]) >= .22 and
+                math.hypot(a[0]-b[0], a[1]-b[1]) <= .035 and
+                max(abs(a[2]), abs(b[2])) <= .16 and
+                abs(a[2]-b[2]) <= .16 and a[2]*b[2] >= 0.)
+
     def observe(self, stamp, planned, smoothed, *, plan_blocked=False):
-        if not all(math.isfinite(v) for v in (*planned, *smoothed)):
+        if not all(math.isfinite(v) for v in (stamp, *planned, *smoothed)):
             return False
         # A blocked pure pivot on the way up to the planned yaw rate
         # also vetoes that faster pivot. Never transfer a veto between
@@ -546,10 +605,10 @@ class RejectedGaitEvidence:
             if (not plan_blocked or math.hypot(*smoothed[:2]) < .01 or
                     planned[0]*smoothed[0] + planned[1]*smoothed[1] <= 0.):
                 return False
-        if self.stamp == stamp:
+        if self.stamp is not None and stamp <= self.stamp:
             return False
         confirmed = (self.stamp is not None and 0. < stamp-self.stamp <= .25
-                     and self.matches(planned, self.command)
+                     and self.same_attempt(planned, self.command)
                      and (math.hypot(*planned[:2]) >= .01 or planned[2]*self.command[2] > 0.))
         self.stamp, self.command = stamp, planned
         return confirmed
@@ -570,8 +629,35 @@ class GaitTransitionWindow:
         self.above_since=self.below_since=self.last_time=None
         self.armed=False
 
-    def eligible(self, speed, now, permitted, previous_speed):
-        if (not permitted or not math.isfinite(speed) or speed<.8*self.minimum or
+    def turning_away(self, speed, hit_y, requested, planned, previous, measured):
+        """Allow a strong approach reduction only on an established away turn.
+
+        The first reduced sample must still carry 90% of walking speed.
+        Subsequent ticks share the original timer in eligible().
+        A centred return, yaw reversal or a new turn cannot start this dip.
+        """
+        if not self.armed or not math.isfinite(speed + hit_y) or abs(hit_y) < .04:
+            return False
+        if self.below_since is None and speed < .90 * self.minimum:
+            return False
+        for vx, vy, wz in (requested, planned, previous):
+            if (not math.isfinite(vx + vy + wz) or vx <= 0. or abs(vy) > 1.e-6 or
+                    wz * hit_y >= 0.):
+                return False
+        # The previous output already includes approach scaling. It can
+        # be smaller than the requested turn as the robot exits an S bend.
+        return (planned[0] >= self.minimum and requested[0] >= self.minimum and
+                abs(planned[2]) >= .05 and abs(requested[2]) >= .05 and
+                measured[0] >= .10 and measured[2] * hit_y < 0.)
+
+    def eligible(self, speed, now, permitted, previous_speed, *, allow_dip=True,
+                 finishing_scan=False):
+        # Only the final tick of an already reduced away turn may decay
+        # another 5% of gait speed. Never increase a capped command or
+        # allow a second such tick, even if a timer fires early.
+        tail = (finishing_scan and self.below_since is not None and
+                .8*self.minimum <= previous_speed < self.minimum and speed <= previous_speed)
+        if (not permitted or not math.isfinite(speed) or speed<(.75 if tail else .8)*self.minimum or
                 (self.last_time is not None and (now<self.last_time or now-self.last_time>.10))):
             self.reset()
             return False
@@ -585,6 +671,9 @@ class GaitTransitionWindow:
                 self.armed=True
                 self.below_since=None
             return False
+        if not allow_dip:
+            self.reset()
+            return False
         self.above_since=None
         if not self.armed:return False
         if self.below_since is None:self.below_since=now
@@ -596,10 +685,13 @@ class ClearanceRecoveryHold:
 
     def __init__(self, clear_seconds=.10):
         self.clear_seconds = clear_seconds
+        self.required_seconds = clear_seconds
         self.blocked = False
         self.clear_since = None
+        self.last_clear = None
 
-    def block(self):
+    def block(self, minimum_clear=0.):
+        self.required_seconds = max(self.required_seconds, minimum_clear)
         self.blocked = True
         self.clear_since = None
 
@@ -615,11 +707,14 @@ class ClearanceRecoveryHold:
         if not observed:
             self.clear_since = None
             return False
-        if self.clear_since is None or now < self.clear_since:
+        if (self.clear_since is None or now < self.last_clear or
+                (self.required_seconds > self.clear_seconds and now-self.last_clear > .12)):
             self.clear_since = now
-        if now - self.clear_since < self.clear_seconds:
+        self.last_clear = now
+        if now - self.clear_since < self.required_seconds:
             return False
         self.blocked = False
+        self.required_seconds = self.clear_seconds
         self.clear_since = None
         return True
 

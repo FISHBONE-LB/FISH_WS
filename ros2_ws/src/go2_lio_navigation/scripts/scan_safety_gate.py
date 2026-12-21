@@ -6,7 +6,7 @@ import time
 import json
 import numpy as np
 
-from geometry_msgs.msg import Point, Point32, PolygonStamped, Twist, TwistStamped
+from geometry_msgs.msg import Point, Point32, PointStamped, PolygonStamped, Twist, TwistStamped
 from visualization_msgs.msg import Marker
 import rclpy
 from rclpy.node import Node
@@ -91,7 +91,11 @@ class ScanSafetyGate(Node):
         self.translation_recovery = ClearanceRecoveryHold(clear_seconds=.08)
         self.rejected_evidence = RejectedGaitEvidence()
         self.rejected_gait_pub = self.create_publisher(TwistStamped, '/safety/rejected_gait', 1)
+        self.contact_pub = self.create_publisher(PointStamped, '/safety/interrupted_contact', 1)
+        self.contact_stamp = None
         self.gait_transition = GaitTransitionWindow(self.minimum_translation)
+        self.away_scan = False
+        self.straight_scan = False
         stop_geometry = (self.stop_front, self.stop_rear, self.stop_width,
                          self.approach.stop_front)
         if (not all(math.isfinite(x) for x in stop_geometry) or
@@ -276,8 +280,11 @@ class ScanSafetyGate(Node):
             self.step(event_driven=True)
 
     def on_scan(self, scan):
+        self.away_scan = False
+        self.straight_scan = False
         self.scan_received = time.monotonic()
         self.scan_stamp = scan.header.stamp.sec + scan.header.stamp.nanosec / 1.e9
+        self.scan_time = scan.header.stamp
         observed = 0
         obstacle_points = []
         endpoint_heights = [] if len(scan.intensities)==len(scan.ranges) else None
@@ -421,6 +428,30 @@ class ScanSafetyGate(Node):
                 self.approach.moving_clear(*(ratio*v for v in intended),max(0.,age),
                                            half_length,half_width))
 
+    def straight_transition_clear(self, speed, hit, requested, plan, bounds, remembered):
+        """Check a single scan of reduced forward motion with yaw removed."""
+        current, steady, obstacles, length, width, age = bounds
+        x, y = hit
+        # Only a flank outside the straight corridor, with measured yaw
+        # already pointing away. Never initiate motion or a new direction.
+        if not (self.gait_transition.armed and x > length+.25 and abs(y) > width+.025 and
+                self.ego_velocity[0] >= self.minimum_translation and self.ego_velocity[2]*y < 0. and
+                self.last_sent_command[0] >= speed and
+                (self.straight_scan or (self.gait_transition.below_since is None and
+                                         speed >= .90*self.minimum_translation))):
+            return False
+        for vx, vy, yaw in (requested, (plan.linear.x, plan.linear.y, plan.angular.z)):
+            if not (vx >= self.minimum_translation and abs(vy) <= 1.e-6 and
+                    yaw*y > 0. and abs(yaw) <= .25):
+                return False
+        candidate = (speed, 0., 0.)
+        if (self.check_recovery_arc(self.ego_velocity, *bounds)[0] < 1. or
+                self.check_recovery_arc(candidate, *bounds)[0] < 1. or
+                self.approach.scale(speed, current, path_half_width=width) < 1.):
+            return False
+        reserve = max(age, current-self.ego_stamp, 0.) + .20 + self.approach.horizon
+        return not math.isfinite(arc_collision_time(remembered, *candidate, length, width, reserve))
+
     def on_unitree(self, message, kind):
         guard = self.unitree_guard
         try:
@@ -518,6 +549,23 @@ class ScanSafetyGate(Node):
                 *(ratio*v for v in command), max(0.,age), length, width)):
             ratio = 0.
         return ratio,native
+
+    def publish_contact_hint(self, index):
+        # Give DWB the limiting endpoint before a full stop. The existing
+        # 400 ms preference expires from acquisition, even on repeated ticks.
+        if (self.approach.pose is None or not self.ego_frame or
+                self.contact_stamp == self.scan_stamp or self.approach.rates[index] > .2):
+            return
+        x, y = self.obstacle_points[index]
+        ox, oy, yaw = self.approach.pose
+        c, s = math.cos(yaw), math.sin(yaw)
+        hint = PointStamped()
+        hint.header.frame_id = self.ego_frame
+        hint.header.stamp = self.scan_time
+        hint.point.x = ox + c*x - s*y
+        hint.point.y = oy + s*x + c*y
+        self.contact_pub.publish(hint)
+        self.contact_stamp = self.scan_stamp
 
     def step(self, event_driven=False):
         step_started = time.perf_counter()
@@ -640,7 +688,9 @@ class ScanSafetyGate(Node):
         input_speed=math.hypot(self.command.linear.x,self.command.linear.y)
         ramp_speed=min(input_speed,max(math.hypot(*self.last_sent_command[:2]),.01))
         plan_fresh=steady-self.planned_received<=self.command_timeout
-        needs_startup=(ramp_speed<self.minimum_translation and input_speed>1.e-6 and
+        # A slowdown during a turn must not restart the longer startup timer.
+        needs_startup=(self.gait_transition.below_since is None and
+            ramp_speed<self.minimum_translation and input_speed>1.e-6 and
             math.isfinite(plan_speed) and plan_speed>=self.minimum_translation and plan_fresh and
             self.command.linear.x*plan.linear.x+self.command.linear.y*plan.linear.y>0.)
         full_gait_feasible=bool(permitted and needs_startup and self.planned_gait_feasible(
@@ -669,13 +719,62 @@ class ScanSafetyGate(Node):
         # minimum: that would violate the contact prediction. Ordinary startup
         # ramps (no safety reduction) must still cross this range normally.
         safe_speed = math.hypot(safe[0], safe[1])
+        # A fast command can be cut substantially while the resulting speed
+        # is only just below gait. Keep that exact reduction briefly when
+        # already steering away. No new allowance for hard braking, memory
+        # constraints, moving returns, an unobserved front or stale intent.
+        # At 50 Hz the same 15 Hz scan is evaluated multiple times.
+        # Only continue a reduction actually sent on this scan. The
+        # receipt deadline never moves, even if the timer fires early.
+        scan_elapsed = steady - self.scan_received
+        same_scan = self.away_scan and 0. <= scan_elapsed <= 1./15.
+        evidence_age = .20 if same_scan else .15
+        scan_slowdown = (
+            permitted and .30 <= ratio < .75 and bool(scan_hit) and
+            memory_scale >= 1. and self.approach.closing == 0. and
+            not self.approach.crossing.points and self.front_observed and
+            self.approach.pose is not None and 0. <= age <= evidence_age and
+            plan_fresh and steady-self.planned_received <= .10 and
+            steady-self.ego_received <= .15 and -.05 <= current-self.ego_stamp <= evidence_age)
+        away_turn = (scan_slowdown and (same_scan or safe_speed < self.minimum_translation) and
+            self.gait_transition.turning_away(
+                safe_speed, self.obstacle_points[scan_hit[0][0]][1], requested,
+                (plan.linear.x, plan.linear.y, plan.angular.z), self.last_sent_command,
+                self.ego_velocity))
+        braking_clear = braking >= 1.-1.e-6
+        if same_scan and away_turn:
+            # The upstream request may still be at cruise while the base
+            # has already slowed. Keep every original speed cap. Only if
+            # approach is strictly more restrictive than braking, check
+            # the actual motion and the last output as well as the final
+            # command below. Any binding brake or new observation wins.
+            # Preserve steering curvature while capping forward speed.
+            # The recovery ramp and final sweep still bound yaw independently.
+            if safe[0] > self.last_sent_command[0]:
+                scale = self.last_sent_command[0] / safe[0]
+                safe = tuple(v * scale for v in safe)
+                safe_speed = math.hypot(*safe[:2])
+            bounds = (current, steady, obstacles, half_length, half_width, age)
+            braking_clear = (scan_approach < braking and
+                self.check_recovery_arc(self.ego_velocity, *bounds)[0] >= 1. and
+                self.check_recovery_arc(self.last_sent_command, *bounds)[0] >= 1.)
+        # Full-gait samples still count as walking while yaw crosses zero
+        # between posts. Require the away turn on every sub-gait sample.
+        straighten = False
+        if (scan_slowdown and not away_turn and braking_clear and unitree_scale >= 1. and
+                .8*self.minimum_translation <= safe_speed < self.minimum_translation and
+                0. <= scan_elapsed <= 1./15. and not self.translation_recovery.blocked):
+            bounds = (current, steady, obstacles, half_length, half_width, age)
+            straighten = self.straight_transition_clear(
+                safe_speed, self.obstacle_points[scan_hit[0][0]], requested, plan, bounds, remembered)
         transition_allowed=self.gait_transition.eligible(safe_speed,steady,
-            # Only a shallow soft slowdown may cross the gait floor. Hard
-            # braking reductions or an incoming surface keep immediate stops.
-            permitted and ratio>=.75 and braking>=1.-1.e-6 and
+            permitted and (ratio>=.75 or scan_slowdown) and braking_clear and
             unitree_scale>=1.-1.e-6 and self.approach.closing<=.2 and
             math.hypot(*self.last_sent_command[:2])>1.e-6,
-            math.hypot(*self.last_sent_command[:2]))
+            math.hypot(*self.last_sent_command[:2]), allow_dip=ratio>=.75 or away_turn or straighten,
+            finishing_scan=bool(same_scan and away_turn and scan_elapsed > 1./15. - .020))
+        if straighten and transition_allowed:
+            safe = (safe_speed, 0., 0.)
         if transition_allowed!=self.last_gait_transition:
             self.last_diagnostic=-1.e30
             self.last_gait_transition=transition_allowed
@@ -723,7 +822,8 @@ class ScanSafetyGate(Node):
         final_ratio = 1. if permitted else 0.
         unitree_recovery_scale = 1.
         has_motion = self.approach.closing > 0.
-        if (recovered != safe or has_motion or pivot_handoff) and any(
+        if (recovered != safe or has_motion or pivot_handoff or
+                ((away_turn or straighten) and transition_allowed)) and any(
                 abs(x) > 1.e-6 for x in recovered) and permitted:
             bounds=(current,steady,obstacles,half_length,half_width,age)
             final_ratio,unitree_recovery_scale=self.check_recovery_arc(recovered,*bounds)
@@ -751,6 +851,11 @@ class ScanSafetyGate(Node):
         # the ramp even while waiting, so that a second veto resets clearance.
         # Timer ticks on the same laser frame are not new observations.
         turn_can_move = permitted and ratio > 1.e-6 and final_ratio > 1.e-6 and abs(checked[2]) > 1.e-6
+        # A closing return can alternate with clear scans during a pivot.
+        # After that veto require four clean observations at the nominal
+        # 15 Hz before accelerating again. Static stops keep the usual hold.
+        if turning and permitted and final_ratio <= 1.e-6 and has_motion:
+            self.turn_recovery.block(minimum_clear=.18)
         turn_released = self.turn_recovery.allows(turning, turn_can_move, self.scan_stamp)
         turn_waiting = turning and turn_can_move and not turn_released
         if not turn_released:
@@ -796,6 +901,12 @@ class ScanSafetyGate(Node):
                       any(abs(x) > 1.e-6 for x in self.last_sent_command))
         if stop_pulse:
             self.stop_pulses += 1
+        if (permitted and plan_fresh and plan.linear.x > 0. and self.command.linear.x > 0.
+                and scan_hit and scan_approach < 1. and
+                (reason == 'execution_below_gait' or
+                 (command[0] > 0. and scan_approach == ratio and
+                  safe_speed <= self.minimum_translation + .06))):
+            self.publish_contact_hint(scan_hit[0][0])
         if (ready and plan_fresh and fresh_command and input_moving and not any(command)
                 and reason in ('execution_below_gait', 'approach_contact', 'recovery_arc_blocked',
                                'unitree_recovery_arc_blocked', 'braking_arc_blocked',
@@ -899,6 +1010,10 @@ class ScanSafetyGate(Node):
                 'startup_policy':'verified_intent_window_v1',
                 'startup_allowed':startup_allowed,
                 'gait_transition_allowed':bool(transition_allowed),
+                'away_turn_transition':bool(away_turn and transition_allowed),
+                'straight_transition':bool(straighten and transition_allowed),
+                'pivot_edge_reassignments':self.approach.edge_reassignments,
+                'away_turn_same_scan':bool(same_scan and away_turn and transition_allowed),
                 'planned_receive_age':round(steady-self.planned_received,3),
                 'planned':[plan.linear.x,plan.angular.z],
                 'collision_model': 'point' if self.point_model else 'rectangle',
@@ -918,6 +1033,8 @@ class ScanSafetyGate(Node):
                         for new, old in zip(command, self.last_sent_command))
         if not event_driven or reduction:
             self.output.publish(output)
+            self.away_scan = bool(away_turn and transition_allowed and command[0] > 0.)
+            self.straight_scan = bool(straighten and transition_allowed and command[0] > 0.)
             self.last_sent_command = command
             self.recovery.commit(command, steady, ramp_armed or final_ratio < 1.)
             if (self.front_observed and valid) or not any(command):

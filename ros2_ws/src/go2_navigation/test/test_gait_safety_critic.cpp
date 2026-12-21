@@ -482,6 +482,36 @@ TEST(ExecutionAvoidance, MemoryDisabledStillRequiresFreshScansAndKeepsImmediateC
   ASSERT_TRUE(current.ready);EXPECT_TRUE(current.memory.empty());
   EXPECT_TRUE(current.allows(.24,0.,0.));
   EXPECT_FALSE(remembered.snapshot("odom",0.,0.,0.).ready);
+  auto hint = node->create_publisher<geometry_msgs::msg::PointStamped>(
+    "/safety/interrupted_contact", rclcpp::QoS(1));
+  hint->on_activate();
+  geometry_msgs::msg::PointStamped mark;
+  mark.header.frame_id = "odom";
+  mark.header.stamp = node->now();
+  // First interrupted scan from the field, with a translated/rotated pose.
+  mark.point.x = 1.161;
+  mark.point.y = 2.565;
+  hint->publish(mark);
+  publish(false);
+  const auto steering = live.snapshot("odom", 1., 2., M_PI_2);
+  ASSERT_EQ(steering.interrupted_at.size(), 1U);
+  EXPECT_NEAR(steering.interrupted_at[0].x, .565, 1.e-6);
+  EXPECT_NEAR(steering.interrupted_at[0].y, -.161, 1.e-6);
+  EXPECT_TRUE(steering.points.empty());
+  double straight, slower, detour;
+  EXPECT_TRUE(steering.allows(.7, 0., 0., &straight));
+  EXPECT_TRUE(steering.allows(.4, 0., 0., &slower));
+  EXPECT_TRUE(steering.allows(.7, 0., .4, &detour));
+  EXPECT_GT(straight, detour);
+  EXPECT_DOUBLE_EQ(straight, slower);
+  EXPECT_TRUE(live.snapshot("map", 1., 2., M_PI_2).interrupted_at.empty());
+  EXPECT_TRUE(live.snapshot("odom", 1., 2.4, M_PI_2).interrupted_at.empty());
+  std::this_thread::sleep_for(std::chrono::milliseconds(410));
+  publish(false);
+  const auto clear = live.snapshot("odom", 1., 2., M_PI_2);
+  EXPECT_TRUE(clear.interrupted_at.empty());
+  EXPECT_TRUE(clear.allows(.7, 0., 0., &straight));
+  EXPECT_DOUBLE_EQ(straight, 0.);
   auto feedback = node->create_publisher<geometry_msgs::msg::TwistStamped>(
     "/safety/rejected_gait", rclcpp::QoS(1));
   feedback->on_activate();

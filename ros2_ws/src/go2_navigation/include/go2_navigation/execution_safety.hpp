@@ -21,6 +21,7 @@
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
+#include "geometry_msgs/msg/point_stamped.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 
 namespace go2_navigation
@@ -93,6 +94,10 @@ struct ExecutionContext
   std::vector<ObstaclePoint> raw, memory, native, points, observed_rays;
 
   geometry_msgs::msg::Twist::ConstSharedPtr rejected_gait;
+  // A contact that just interrupted walking is a steering hint only. Keep
+  // it out of points, braking, clearance, reverse visibility and the maps.
+  std::vector<ObstaclePoint> interrupted_at;
+  double interruption_weight{0.};
 
   bool recently_rejected(double vx, double vy, double wz) const
   {
@@ -219,6 +224,13 @@ struct ExecutionContext
       if (!native_clear(vx, vy, wz, native_braking + reserve)) {
         *gait_cost = std::max(*gait_cost, .65);
       }
+      // Compare the same distance along each arc. Merely slowing down
+      // on the interrupted line should not win over steering past it.
+      if (!interrupted_at.empty() && !execution_arc_clear(
+          interrupted_at, vx, vy, wz, half_length, half_width, .45 / speed))
+      {
+        *gait_cost = std::max(*gait_cost, .65 * interruption_weight);
+      }
     }
     return true;
   }
@@ -262,6 +274,15 @@ public:
       throw std::runtime_error("Invalid HAP position for the predicted near-contact guard");
     }
     const auto qos = rclcpp::SensorDataQoS().keep_last(1);
+    contact_sub_ = node->create_subscription<geometry_msgs::msg::PointStamped>(
+      "/safety/interrupted_contact", qos,
+      [this](geometry_msgs::msg::PointStamped::ConstSharedPtr m) {
+        if (m->header.frame_id.empty() || !std::isfinite(m->point.x) ||
+          !std::isfinite(m->point.y)) {return;}
+        std::lock_guard<std::mutex> lock(mutex_);
+        contact_ = m;
+        contact_received_ = steady();
+      });
     rejected_sub_ = node->create_subscription<geometry_msgs::msg::TwistStamped>(
       "/safety/rejected_gait", qos, [this](geometry_msgs::msg::TwistStamped::ConstSharedPtr m) {
         if (m->header.frame_id != base_frame_) {return;}
@@ -406,6 +427,17 @@ public:
     result.observed_rays=scan_points_;
     result.observed_rays.insert(result.observed_rays.end(),observed_floor_.begin(),observed_floor_.end());
     const double c = std::cos(yaw), s = std::sin(yaw);
+    if (contact_ && contact_->header.frame_id == frame) {
+      const double age = now - rclcpp::Time(contact_->header.stamp).seconds();
+      if (age >= 0. && age < .40 && receive_now - contact_received_ < .40) {
+        const double dx = contact_->point.x - x, dy = contact_->point.y - y;
+        const double forward = c * dx + s * dy;
+        if (forward > half_length_) {
+          result.interrupted_at.push_back({forward, -s * dx + c * dy});
+          result.interruption_weight = std::min(1., (.40 - age) / .20);
+        }
+      }
+    }
     if (memory_required_) {for (const auto & p : memory_points_) {
       const double dx = p.x - x, dy = p.y - y;
       result.memory.push_back({c * dx + s * dy, -s * dx + c * dy});
@@ -447,6 +479,9 @@ private:
   double scan_stamp_{-1.e30}, memory_stamp_{-1.e30};
   double scan_received_{-1.e30}, memory_received_{-1.e30};
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr rejected_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr contact_sub_;
+  geometry_msgs::msg::PointStamped::ConstSharedPtr contact_;
+  double contact_received_{-1.e30};
   geometry_msgs::msg::Twist::ConstSharedPtr rejected_gait_;
   double rejected_stamp_{-1.e30}, rejected_received_{-1.e30};
   std::string base_frame_, memory_frame_;

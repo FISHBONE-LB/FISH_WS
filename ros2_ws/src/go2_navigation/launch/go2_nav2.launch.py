@@ -121,6 +121,19 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
                 wake = deepcopy(area)
                 wake.set('wait_if_blocked', 'true')
                 recovery.find("ReactiveFallback[@name='RecoveryFallback']").insert(1, wake)
+                # Give a confirmed obstruction its own bounded wait even
+                # on the last shared retry. Halt the entire pipeline first,
+                # including FollowPath. On clearance rerun all validators.
+                recovery.remove(pipeline)
+                hold = ET.Element('RecoveryNode', name='GoalClearanceRecovery',
+                                  number_of_retries='1')
+                recovery.insert(0, hold)
+                hold.append(pipeline)
+                interruptible = ET.SubElement(hold, 'ReactiveFallback')
+                ET.SubElement(interruptible, 'GoalUpdated')
+                reserve = deepcopy(wake)
+                reserve.set('reserve_for', '{goal}')
+                interruptible.append(reserve)
             # Reuse a healthy path first. For a fresh off-axis goal, try a
             # checked pivot and straight approach before imposing a lattice
             # heading. A blocked sweep falls through to the regular planner.
@@ -160,15 +173,18 @@ def _include_nav2(context, nav_to_pose_bt, nav_to_pose_mppi_bt):
             retries = ET.SubElement(retry, 'Fallback')
             single = ET.Element('ComputePathToPose', server_timeout='1000',
                                 goal='{approach_goal}', path='{approach_path}', planner_id='GridBased')
-            # In either search the obstacle can clear between costmap
-            # updates. Never commit a new bend without rechecking direct.
+            # Recheck the short straight sweep after the alternative search.
+            # The exact lattice search already failed this tick. Repeating
+            # it here delays an available route and can race the next map.
             for planner in (single, compute):
                 staged = ET.SubElement(retries, 'Sequence')
                 staged.append(planner)
                 prefer_direct = ET.SubElement(staged, 'Fallback')
                 prefer_direct.append(deepcopy(nearby))
-                prefer_direct.append(deepcopy(branch))
-                prefer_direct.append(deepcopy(alternative))
+                checked = deepcopy(alternative)
+                checked.insert(0, ET.Element('IsPathValid', path='{approach_path}',
+                                             server_timeout='{server_timeout}'))
+                prefer_direct.append(checked)
             search = ET.SubElement(choices, 'Sequence')
             ET.SubElement(search, 'LatestGoalPose', input='{planning_goal}', output='{route_goal}',
                           anchor_frame='odom_lio', position_only_approach='true', refresh_bearing='true')

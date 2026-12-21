@@ -63,21 +63,24 @@ class WallRegistrationTests(unittest.TestCase):
         target = (.825, .025, 5., None, 0, .12, .42)
         memory = SimpleNamespace(cells={(20, 0):old, (16, 0):target, (16, -1):target})
         tracks = SimpleNamespace(tracks={}, dynamic_cells={})
-        self.assertEqual(state.merged_keys(memory, tracks), {(20, 0)})
+        self.assertEqual(state.merged_keys(memory, tracks, now=state.stamp), {(20, 0)})
+        self.assertEqual(state.merged_keys(memory, tracks, now=5.3), {(20, 0)})
+        self.assertFalse(state.merged_keys(memory, tracks, now=5.41))
+        self.assertFalse(state.merged_keys(memory, tracks, now=4.8))
         self.assertIs(memory.cells[20, 0], old)
         tracks.dynamic_cells[16, 0] = 1
         tracks.tracks[1] = dict(dynamic=True, stamp=5., trail=[
             (4.6, (.5, 0.), 0.), (4.7, (.6, 0.), 0.), (4.8, (.7, 0.), 0.), (5., (.8, 0.), 0.)])
-        self.assertFalse(state.merged_keys(memory, tracks))
+        self.assertFalse(state.merged_keys(memory, tracks, now=state.stamp))
         tracks.tracks.clear()
         memory.cells[20, 0] = (*old[:2], 5., *old[3:])
-        self.assertFalse(state.merged_keys(memory, tracks))
+        self.assertFalse(state.merged_keys(memory, tracks, now=state.stamp))
         memory.cells[20, 0] = old
         del memory.cells[16, 0]
-        self.assertFalse(state.merged_keys(memory, tracks))
+        self.assertFalse(state.merged_keys(memory, tracks, now=state.stamp))
         memory.cells[16, 0] = target
         state.stamp = 6.5
-        self.assertFalse(state.merged_keys(memory, tracks))
+        self.assertFalse(state.merged_keys(memory, tracks, now=state.stamp))
 
     def test_delayed_fit_cannot_cross_a_pose_change_or_reset(self):
         for reset in (True, False):
@@ -93,3 +96,51 @@ class WallRegistrationTests(unittest.TestCase):
             state.pending.set_result(Match((-.2, 0.), {(1, 1): (1., ())}))
             state.observe(None, np.empty((0, 3)), (.4, 0., 0.), None, 5.1, None, None)
             self.assertFalse(state.match.pairs)
+
+    def test_longer_landmark_window_still_requires_current_wall(self):
+        a, b = scene()
+        old = np.vstack((a, panel(1.025)))
+        new = np.vstack((b, panel(.825)))
+        geometry = np.array([[1.025, .025, 1., np.nan, 0., .12, .42],
+                             [.825, .025, 5., np.nan, 0., .12, .42],
+                             [.825, -.025, 5., np.nan, 0., .12, .42],
+                             [.425, .375, 1., np.nan, 0., .15, .30]])
+        def match(latest):
+            return register_walls([old]*96, [new]*64 + latest, (0., 0., 0.),
+                                  geometry, 4., .05, np.array([.28, 0., .32]))
+        # Older landmarks in both halves of the extended window establish
+        # alignment. They cannot replace a missing current wall.
+        self.assertEqual(set(match([panel(.825)]*32).pairs), {(20, 0)})
+        self.assertFalse(match([b]*32).pairs)
+        self.assertFalse(match([new]*31 + [np.array([[1.025, .025, .27]])]).pairs)
+
+    def test_stationary_registration_is_bounded_and_revalidates_before_renewal(self):
+        from unittest.mock import Mock
+        state = WallRegistration()
+        worker = Mock()
+        memory = SimpleNamespace(resolution=.05)
+        def observe(t, x):
+            state.observe(worker, np.empty((0, 3)), (x, 0., 0.), np.zeros(3), t,
+                          memory, lambda: np.empty((0, 7)))
+        for i in range(150):
+            observe(i/15., 0.)
+        self.assertEqual(len(state.frames), 96)
+        for i in range(32):
+            observe(10.+i/15., 1.)
+        args = worker.submit.call_args.args
+        self.assertEqual((len(args[1]), len(args[2])), (96, 32))
+        worker.submit.reset_mock()
+        state.pending = None
+        state.reference = ((0., 0., 0.), -120., args[1])
+        state.next_run = 0.
+        observe(12.15, 1.)
+        worker.submit.assert_not_called()
+        state.next_run = 0.
+        state.match = Match((-.2, 0.), {(20, 0): (1., ((16, 0), (16, -1)))})
+        state.valid_until = 12.3
+        observe(12.2, 1.)
+        worker.submit.assert_called_once()
+        state.pending = None
+        state.next_run = 0.
+        observe(12.4, 1.)
+        worker.submit.assert_called_once()

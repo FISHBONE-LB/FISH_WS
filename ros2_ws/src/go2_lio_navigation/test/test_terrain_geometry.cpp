@@ -53,3 +53,92 @@ TEST(TerrainSlope, MeasuresTrueInclinesAndRejectsCollinearSupport)
     EXPECT_EQ(go2_lio_navigation::surface_slope(cells,9,9,4,4,.08,.24,2),0.);
   }
 }
+
+namespace
+{
+using go2_lio_navigation::Surface;
+
+struct TerrainPatch
+{
+  std::vector<SurfaceCell> cells = std::vector<SurfaceCell>(81);
+  std::vector<Surface> surfaces = std::vector<Surface>(81, Surface::Floor);
+
+  void set(int x, int y, double low, double high)
+  {
+    cells[9*y+x].minimum = low;
+    surfaces[9*y+x] = go2_lio_navigation::surface_kind(low, high, 0.);
+  }
+
+  go2_lio_navigation::TerrainGradient at(int x, int y) const
+  {
+    return go2_lio_navigation::terrain_gradient(cells, 9, 9, x, y, .08, .24, 2, surfaces, .15);
+  }
+};
+}
+
+TEST(TerrainEdge, WallAndBoxDoNotExtendOntoObservedLevelFloor)
+{
+  for (int rows : {3, 9}) {
+    TerrainPatch patch;
+    for (int y = 0; y < rows; ++y) {
+      for (int x = 5; x < 9; ++x) {patch.set(x, y, .32, .43);}
+    }
+    const int y = rows/2;
+    EXPECT_DOUBLE_EQ(patch.at(4,y).step, 0.);
+    EXPECT_DOUBLE_EQ(patch.at(4,y).slope, 0.);
+    EXPECT_DOUBLE_EQ(patch.at(3,y).slope, 0.);
+    EXPECT_DOUBLE_EQ(patch.at(5,y).step, .32);
+    patch.surfaces.clear();
+    EXPECT_DOUBLE_EQ(patch.at(4,y).step, .32);
+    if (rows == 9) {EXPECT_GT(patch.at(3,y).slope, 30.);}
+  }
+}
+
+TEST(TerrainEdge, PreserveDropStepAndMixedHeightColumn)
+{
+  TerrainPatch patch;
+  patch.set(5, 4, .18, .18);
+  EXPECT_DOUBLE_EQ(patch.at(5,4).step, .18);
+  patch.set(3, 4, -.23, -.23);
+  EXPECT_DOUBLE_EQ(patch.at(4,4).step, .23);
+  patch.set(3, 4, 0., 0.);
+  patch.set(4, 4, 0., .24);
+  EXPECT_EQ(patch.surfaces[40], Surface::Other);
+  EXPECT_DOUBLE_EQ(patch.at(4,4).step, .18);
+}
+
+TEST(TerrainEdge, SparseOrCollinearFloorDoesNotWaiveStep)
+{
+  TerrainPatch patch;
+  for (int i=0; i<81; ++i) {
+    if (i/9 != 4) {patch.cells[i].count=1;}
+  }
+  patch.set(5, 4, .31, .31);
+  EXPECT_DOUBLE_EQ(patch.at(4,4).step, .31);
+}
+
+TEST(TerrainEdge, SecondFloorDirectionMayBridgeOneMissingScanLine)
+{
+  TerrainPatch patch;
+  for (int i=0; i<81; ++i) {
+    if (i/9 != 4 && i/9 != 6) {patch.cells[i].count=0;}
+  }
+  patch.set(4, 4, -.03, .01);
+  patch.set(5, 4, .13, .14);
+  EXPECT_NEAR(patch.at(4,4).step, .03, 1.e-9);
+  EXPECT_NEAR(patch.at(5,4).step, .16, 1.e-9);
+  patch.set(4, 4, 0., .01);
+  EXPECT_NEAR(patch.at(4,4).step, .13, 1.e-9);
+}
+
+TEST(TerrainEdge, SteepRampIsNotFlatGround)
+{
+  TerrainPatch patch;
+  for (int y=0; y<9; ++y) {
+    for (int x=0; x<9; ++x) {
+      const double z = (x-4)*.08;
+      patch.set(x,y,z,z);
+    }
+  }
+  EXPECT_NEAR(patch.at(4,4).slope, 45., 1.e-8);
+}

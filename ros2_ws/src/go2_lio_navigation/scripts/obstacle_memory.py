@@ -218,6 +218,7 @@ class RememberedObstacles(Node):
         self.listener = TransformListener(self.tf,self)
         self.pending = deque(maxlen=8)
         self.localized = False
+        self.resume_after_ns = -1
         self.pose = None
         self.stamp = None
         self.tf_failures = 0
@@ -338,14 +339,38 @@ class RememberedObstacles(Node):
         self.get_logger().info('Obstacle memory: bounded 3-D clear evidence; blind sectors retained')
 
     def on_localization_valid(self, message):
+        if message.data == self.localized:
+            return
         self.localized = message.data
-        if not self.localized:
-            # Replace transient-local navigation snapshots immediately. Keep
-            # memory itself: loss of localization is not proof of free space.
-            self.memory.pending_hits.clear()
-            if hasattr(self, 'walls'):
-                self.walls.reset()
-            self.publish_maps(force=True)
+        if self.localized:
+            # Late DDS callbacks may still carry frames from the outage.
+            self.resume_after_ns = self.get_clock().now().nanoseconds
+            return
+
+        self.pose = self.stamp = None
+        self.walls.reset()
+        self.pending.clear()
+        self.processed.clear()
+        self.full_poses.clear()
+        self.pose_order.clear()
+        self.deferred_reference_clears.clear()
+        self.last_observation_stamp = self.last_clearing_stamp = -math.inf
+        if self.clearing is not None:
+            # Running jobs cannot be cancelled. Only update_clearing can
+            # commit a result, so detach it even if cancel() returns False.
+            self.clearing.cancel()
+            self.clearing = self.clearing_context = self.clearing_keys = None
+            self.stale_clearing_results += 1
+        self.memory.pending_hits.clear()
+        # Near and far jobs cover different subsets. Reset every partial
+        # free-ray count while retaining all observed occupancy and heights.
+        for key, cell in self.memory.cells.items():
+            if cell[3] is not None or cell[4]:
+                self.memory.cells[key] = (*cell[:3], None, 0, *cell[5:])
+        self.geometry = None
+        self.publish_points()
+        self.publish_maps(force=True)
+        self.publish_display_cells()
 
     def save_state(self,request,response):
         try:
@@ -405,6 +430,8 @@ class RememberedObstacles(Node):
     def on_full_pose(self,msg):
         if msg.header.frame_id!=self.frame or not msg.child_frame_id:return
         self.received_poses += 1
+        if not self.localized or Time.from_msg(msg.header.stamp).nanoseconds <= self.resume_after_ns:
+            return
         key=(msg.header.stamp.sec,msg.header.stamp.nanosec)
         if key not in self.full_poses:self.pose_order.append(key)
         self.full_poses[key]=msg
@@ -548,6 +575,8 @@ class RememberedObstacles(Node):
     def on_scan(self,msg):
         if msg.header.frame_id == self.body_frame:
             self.received_scans += 1
+            if not self.localized or Time.from_msg(msg.header.stamp).nanoseconds <= self.resume_after_ns:
+                return
             self.pending.append(msg)
             self.process()
 
@@ -697,7 +726,8 @@ class RememberedObstacles(Node):
         # the complete unmodified observations.
         if not self.wall_enabled or not self.walls.match.pairs:
             return None
-        merged = self.walls.merged_keys(self.memory, self.motion)
+        merged = self.walls.merged_keys(self.memory, self.motion,
+                                        now=self.get_clock().now().nanoseconds/1.e9)
         if not merged:
             return None
         # Bound Python work to the local patch even on large maps.
@@ -835,7 +865,8 @@ class RememberedObstacles(Node):
         self.status_pub.publish(String(data=json.dumps({
             'localized':self.localized,'cells':len(self.memory.cells),'scan_age':age,
             'wall_shift_xy_m':self.walls.match.shift,
-            'merged_wall_cells':len(self.walls.merged_keys(self.memory,self.motion)),
+            'merged_wall_cells':len(self.walls.merged_keys(self.memory,self.motion,
+                                    now=self.get_clock().now().nanoseconds/1.e9)),
             'background_cpu_limited':self.cpu_budget.overloaded,
             'host_cpu_busy':self.cpu_budget.busy,
             'observation_mode':self.observation_mode,
@@ -912,14 +943,17 @@ class RememberedObstacles(Node):
         geometry = self.geometry_snapshot()
         world = geometry[:, :2]
         merged = self.merged_wall_mask(geometry) if getattr(self, 'wall_enabled', False) else None
+        projection = None if merged is None else np.packbits(merged).tobytes()
         for key,source in list(self.maps.items()):
             try:
+                if Time.from_msg(source.header.stamp).nanoseconds <= self.resume_after_ns:
+                    continue
                 if source.header.frame_id == self.frame:
                     tx,ty,yaw = 0.,0.,0.
                 else:
                     t = self.tf.lookup_transform(source.header.frame_id,self.frame,Time())
                     tx,ty,yaw = t.transform.translation.x,t.transform.translation.y,yaw_of(t.transform.rotation)
-                revision=(id(source),self.occupancy_revision,tx,ty,yaw)
+                revision=(id(source),self.occupancy_revision,projection,tx,ty,yaw)
                 if self.published_maps.get(key)==revision:continue
                 c,s = math.cos(yaw),math.sin(yaw)
                 origin = source.info.origin

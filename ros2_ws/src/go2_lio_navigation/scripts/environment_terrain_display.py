@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped
-from go2_navigation.driving_cloud import historical_layers, live_scan_stamp, RollingLiveVoxels
+from go2_navigation.driving_cloud import WallHistoryView, live_scan_stamp, RollingLiveVoxels
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
@@ -53,6 +53,7 @@ class EnvironmentTerrainDisplay(Node):
         self.driving_scan = self.driving_ground = self.previous_structure = None
         self.driving_tf = self.driving_listener = None
         self.live_voxels = RollingLiveVoxels()
+        self.wall_history = WallHistoryView()
         self.create_timer(1./15., self.update_driving_view)
 
     def update_driving_view(self):
@@ -71,6 +72,8 @@ class EnvironmentTerrainDisplay(Node):
             self.driving_subscriptions.clear()
             self.driving_scan = self.driving_ground = None
             self.live_voxels.reset()
+            if self.wall_history.source is not None:
+                self.wall_history = WallHistoryView()
             if self.driving_listener is not None:
                 self.driving_listener.unregister()
                 self.driving_tf = self.driving_listener = None
@@ -90,6 +93,7 @@ class EnvironmentTerrainDisplay(Node):
             ]
         empty = self.live_voxels.expire(self.get_clock().now(),force=not self.localized)
         if empty is not None:self.live.publish(empty)
+        self.on_driving_structure(None)
         message, ground = self.driving_scan, self.driving_ground
         if not self.localized or message is None:
             return
@@ -110,7 +114,11 @@ class EnvironmentTerrainDisplay(Node):
 
     def on_driving_structure(self, message):
         try:
-            layers = historical_layers(message)
+            layers = self.wall_history.update(
+                message, self.live_voxels.memory if self.localized else None,
+                self.get_clock().now(), self.driving_tf)
+            if layers is None:
+                return
             previous = self.previous_structure
             if previous is None or any(a.data!=b.data or a.header.frame_id!=b.header.frame_id
                                        for a,b in zip(previous,layers)):

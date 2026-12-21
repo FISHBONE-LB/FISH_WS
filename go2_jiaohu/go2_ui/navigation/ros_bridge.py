@@ -33,7 +33,7 @@ try:
     from std_msgs.msg import Bool, String
     from nav_msgs.msg import OccupancyGrid, Odometry, Path
     from sensor_msgs.msg import PointCloud2
-    from go2_navigation.driving_cloud import historical_layers, live_scan_stamp, RollingLiveVoxels
+    from go2_navigation.driving_cloud import WallHistoryView, live_scan_stamp, RollingLiveVoxels
     from rclpy.action import ActionClient
     from rclpy.context import Context
     from rclpy.duration import Duration
@@ -88,6 +88,7 @@ class RosNavigationWorker(QThread):
         self._navigator = None
         self._tf_buffer = None
         self._tf_listener = None
+        self._wall_history = WallHistoryView() if ROS_AVAILABLE else None
         self._goal_handle = None
         self._goal_request_pending = False
         self._cancel_pending = False
@@ -214,6 +215,7 @@ class RosNavigationWorker(QThread):
         self._driving_scan = self._driving_ground = None
         self._live_voxels = RollingLiveVoxels()
         self._structure_cloud = None
+        self._wall_history = WallHistoryView()
         self._node.create_timer(1./15., self._update_driving_display)
 
         # Display poses and paths in the received LIO map frame. RViz handles
@@ -262,6 +264,8 @@ class RosNavigationWorker(QThread):
             self._driving_subs.clear()
             self._driving_scan = self._driving_ground = None
             self._live_voxels.reset()
+            if self._wall_history.source is not None:
+                self._wall_history = WallHistoryView()
             return
         if not self._driving_subs:
             history_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
@@ -280,12 +284,18 @@ class RosNavigationWorker(QThread):
                                        force=self._localization_valid is not True)
         if empty is not None:
             self._driving_cloud_pub.publish(empty)
+        self._on_driving_structure(None)
         if self._localization_valid is True and self._driving_scan is not None:
             self._publish_driving_obstacles()
 
     def _on_driving_structure(self, message):
         try:
-            layers = historical_layers(message)
+            memory = self._live_voxels.memory if self._localization_valid is True else None
+            layers = self._wall_history.update(
+                message, memory, self._node.get_clock().now() if memory is not None else None,
+                self._tf_buffer)
+            if layers is None:
+                return
             previous = self._structure_cloud
             if previous is None or any(a.data!=b.data or a.header.frame_id!=b.header.frame_id
                                        for a,b in zip(previous,layers)):

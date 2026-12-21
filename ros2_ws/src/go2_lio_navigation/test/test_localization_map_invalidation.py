@@ -10,6 +10,7 @@ from std_msgs.msg import Bool
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from obstacle_memory import RememberedObstacles
+from wall_registration import Match, WallRegistration
 from environment_terrain_display import EnvironmentTerrainDisplay
 
 
@@ -24,10 +25,10 @@ def fixture():
     node = SimpleNamespace(localized=False, pose=(0.,0.,0.), fault=None,
         maps={'local': source}, map_resolutions={'local': .04}, published_maps={},
         published_map_content={}, prepared_maps={}, occupancy_revision=0,
-        navigation_publish_rate=15.,
+        navigation_publish_rate=15., resume_after_ns=-1,
         geometry_snapshot=lambda: np.empty((0, 7)), frame='odom_lio',
         map_publishers={'local': Mock()}, cpu_budget=SimpleNamespace(last_jobs={}, due=lambda *_a, **_kw: True),
-        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: stamp)),
+        get_clock=lambda: SimpleNamespace(now=lambda: SimpleNamespace(to_msg=lambda: stamp, nanoseconds=0)),
         memory=SimpleNamespace(cells={(1,1): ('keep',)}))
     return node, source
 
@@ -52,13 +53,33 @@ def test_fault_with_valid_flag_also_withdraws_old_map():
 
 
 def test_localization_loss_publishes_immediately():
-    memory = SimpleNamespace(pending_hits={(1,2): (1., .15, .30)}, cells={(3,4): ('keep',)})
-    node = SimpleNamespace(localized=True, publish_maps=Mock(), memory=memory)
+    cell = (.175, .225, 1., None, 0, .15, .30)
+    memory = SimpleNamespace(pending_hits={(1,2): (1., .15, .30)}, cells={(3,4): cell})
+    node = SimpleNamespace(localized=True, publish_maps=Mock(), memory=memory,
+        pending=[], processed=[], full_poses={}, pose_order=[], walls=Mock(), clearing=None,
+        deferred_reference_clears=[], publish_points=Mock(), publish_display_cells=Mock())
     RememberedObstacles.on_localization_valid(node, Bool(data=False))
     assert node.localized is False
     assert memory.pending_hits == {}
-    assert memory.cells == {(3,4): ('keep',)}
+    assert memory.cells == {(3,4): cell}
+    node.publish_points.assert_called_once()
+    node.publish_display_cells.assert_called_once()
     node.publish_maps.assert_called_once_with(force=True)
+
+
+def test_recovery_waits_for_fresh_terrain_even_after_new_pose():
+    node, source = fixture()
+    RememberedObstacles.publish_maps(node, force=True)
+    node.localized = True
+    node.resume_after_ns = 1_000_000_000
+    RememberedObstacles.publish_maps(node)
+    publisher = node.map_publishers['local'].publish
+    assert publisher.call_count == 1
+    assert set(publisher.call_args.args[0].data) == {-1}
+    source.header.stamp.sec = 2
+    RememberedObstacles.publish_maps(node)
+    assert publisher.call_count == 2
+    assert 100 in publisher.call_args.args[0].data
 
 
 def test_unchanged_occupancy_does_not_churn_inflation_and_clear_publishes_immediately():
@@ -105,11 +126,40 @@ def test_merged_wall_is_unknown_except_for_measured_occupancy_and_restores():
     out = node.map_publishers['local'].publish.call_args.args[0]
     assert list(out.data)[:4] == [-1, 100, 100, 100]
     node.merged_wall_mask = lambda _: None
-    node.occupancy_revision += 1
-    RememberedObstacles.publish_maps(node, force=True)
+    # No new terrain or obstacle scan arrives when a projection times out.
+    RememberedObstacles.publish_maps(node)
     out = node.map_publishers['local'].publish.call_args.args[0]
     assert list(out.data)[:4] == [100, 100, 100, 100]
     assert list(source.data) == [0, 100, -1, 0]
+
+
+def test_timer_restores_wall_when_scans_and_terrain_both_stop():
+    node, source = fixture()
+    node.localized = node.wall_enabled = True
+    source.data = [0, 0, 0, 0]
+    clock = SimpleNamespace(nanoseconds=5_100_000_000)
+    node.get_clock = lambda: SimpleNamespace(now=lambda: clock)
+    node.walls = WallRegistration()
+    node.walls.stamp, node.walls.valid_until = 5., 7.
+    node.walls.match = Match((-.2, 0.), {(24, 0): (1., ((20, 0), (20, -1)))})
+    node.motion = SimpleNamespace(tracks={}, dynamic_cells={})
+    node.memory.resolution = .05
+    node.memory.cells = {
+        (24, 0): (1.225, .025, 1., None, 0, .12, .42),
+        (20, 0): (1.025, .025, 5., None, 0, .12, .42),
+        (20, -1): (1.025, -.025, 5., None, 0, .12, .42)}
+    geometry = np.array(list(node.memory.cells.values()), dtype=float)
+    node.geometry_snapshot = lambda: geometry
+    node.merged_wall_mask = lambda rows: RememberedObstacles.merged_wall_mask(node, rows)
+    publisher = node.map_publishers['local'].publish
+    RememberedObstacles.publish_maps(node)
+    assert publisher.call_args.args[0].data[0] == -1
+    clock.nanoseconds = 5_410_000_000
+    RememberedObstacles.publish_maps(node)
+    assert publisher.call_args.args[0].data[0] == 100
+    RememberedObstacles.publish_maps(node)
+    assert publisher.call_count == 2
+    assert len(node.memory.cells) == 3
 
 
 def test_wall_projection_metadata_and_unmodified_collision_snapshot():

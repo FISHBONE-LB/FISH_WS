@@ -14,6 +14,7 @@
 
 #include <Eigen/Geometry>
 #include "go2_lio_navigation/terrain_geometry.hpp"
+#include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <nav_msgs/msg/occupancy_grid.hpp>
 #include <pcl/common/point_tests.h>
@@ -173,6 +174,16 @@ public:
     local_cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       local_cloud_topic_, rclcpp::SensorDataQoS().keep_last(2),
       std::bind(&TraversabilityMapper::on_local_cloud, this, std::placeholders::_1));
+    const auto ground_topic = declare_parameter<std::string>("ground_plane_topic", "");
+    if (!ground_topic.empty()) {
+      ground_sub_ = create_subscription<geometry_msgs::msg::PoseStamped>(
+        ground_topic, rclcpp::SensorDataQoS().keep_last(3),
+        [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) {
+          if (!localization_valid_.load()) {return;}
+          std::lock_guard<std::mutex> lock(mutex_);
+          ground_ = msg;
+        });
+    }
     if (use_pose_graph_cloud_) {
       global_cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         global_cloud_topic_, map_qos,
@@ -296,6 +307,7 @@ private:
     {
       std::lock_guard<std::mutex> lock(mutex_);
       local_history_.clear();
+      ground_.reset();
       global_cloud_.reset();
       if (have_published_maps_) {
         empty_local = last_local_map_;
@@ -326,11 +338,34 @@ private:
       "Localization invalid or stale; cleared terrain history and published unknown maps");
   }
 
+  // Use only a measured plane paired with a cloud in this rolling window.
+  // An optional correction must never wait for TF or delay map publication.
+  Eigen::Vector4d ground_in_odom(const geometry_msgs::msg::PoseStamped & plane) const
+  {
+    const auto & q = plane.pose.orientation;
+    const auto & p = plane.pose.position;
+    const Eigen::Quaterniond rotation(q.w, q.x, q.y, q.z);
+    if (!rotation.coeffs().allFinite() || std::abs(rotation.squaredNorm()-1.) > .001) {
+      return Eigen::Vector4d::Zero();
+    }
+    try {
+      const auto tf = transform_to_eigen(tf_buffer_.lookupTransform(
+        odom_frame_, plane.header.frame_id, rclcpp::Time(plane.header.stamp)).transform);
+      const Eigen::Vector3d normal = tf.linear() * (rotation.normalized() * Eigen::Vector3d::UnitZ());
+      const Eigen::Vector3d point = tf * Eigen::Vector3d(p.x, p.y, p.z);
+      if (normal.allFinite() && point.allFinite() && normal.z() >= .985) {
+        return {normal.x(), normal.y(), normal.z(), -normal.dot(point)};
+      }
+    } catch (const tf2::TransformException &) {}
+    return Eigen::Vector4d::Zero();
+  }
+
   BuiltGrid build_grid(
     const Cloud & cloud, const std::string & frame, const Eigen::Vector3d & center,
     double length_x, double length_y, int min_points_per_cell,
     const rclcpp::Time & stamp, const Cloud * raytrace_cloud, bool include_surface=false,
-    const Eigen::Vector3d * ray_origin=nullptr) const
+    const Eigen::Vector3d * ray_origin=nullptr,
+    const Eigen::Vector4d & ground=Eigen::Vector4d::Zero()) const
   {
     const int width = std::max(1, static_cast<int>(std::ceil(length_x / resolution_)));
     const int height = std::max(1, static_cast<int>(std::ceil(length_y / resolution_)));
@@ -422,9 +457,23 @@ private:
       }
     }
 
-    const int offsets[8][2] = {
-      {-1, -1}, {0, -1}, {1, -1}, {-1, 0},
-      {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+    std::vector<go2_lio_navigation::Surface> surfaces;
+    if (ground.z() > 0.) {
+      surfaces.resize(cells.size(), go2_lio_navigation::Surface::Other);
+      for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+          const int i = y * width + x;
+          const auto & cell = cells[i];
+          if (cell.count < static_cast<std::size_t>(min_points_per_cell)) {continue;}
+          const double wx = origin_x + (x+.5)*resolution_;
+          const double wy = origin_y + (y+.5)*resolution_;
+          if (std::hypot(wx-center.x(), wy-center.y()) > 2.) {continue;}
+          const double z = -(ground.x()*wx + ground.y()*wy + ground.w()) / ground.z();
+          surfaces[i] = go2_lio_navigation::surface_kind(
+            cell.minimum, cell.maximum, z);
+        }
+      }
+    }
     for (int y = 0; y < height; ++y) {
       for (int x = 0; x < width; ++x) {
         const auto index = static_cast<std::size_t>(y * width + x);
@@ -436,26 +485,14 @@ private:
         const double variance = std::max(
           0.0, cell.sum_sq / static_cast<double>(cell.count) - mean * mean);
         const double roughness = std::sqrt(variance);
-        double max_step = 0.0;
-        for (const auto & offset : offsets) {
-          const int nx = x + offset[0];
-          const int ny = y + offset[1];
-          if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
-            continue;
-          }
-          const auto & neighbor = cells[static_cast<std::size_t>(ny * width + nx)];
-          if (neighbor.count < static_cast<std::size_t>(min_points_per_cell)) {
-            continue;
-          }
-          max_step = std::max(max_step, std::abs(cell.minimum - neighbor.minimum));
-        }
-        const double slope = go2_lio_navigation::surface_slope(
-          cells,width,height,x,y,resolution_,slope_baseline_,min_points_per_cell);
+        const auto gradient = go2_lio_navigation::terrain_gradient(
+          cells, width, height, x, y, resolution_, slope_baseline_, min_points_per_cell,
+          surfaces, max_step_height_);
         const double vertical_extent = cell.maximum - cell.minimum;
         double normalized = std::max(
         {
-          slope / std::max(1.0, max_slope_deg_),
-          max_step / std::max(0.01, max_step_height_),
+          gradient.slope / std::max(1.0, max_slope_deg_),
+          gradient.step / std::max(0.01, max_step_height_),
           roughness / std::max(0.005, max_roughness_)});
         if (vertical_extent >= obstacle_height_) {
           normalized = 1.0;
@@ -483,6 +520,7 @@ private:
       return;
     }
     Cloud::Ptr local_cloud = std::make_shared<Cloud>();
+    geometry_msgs::msg::PoseStamped::ConstSharedPtr plane;
     Cloud::Ptr global_cloud;
     Cloud::Ptr ray_cloud = local_cloud;
     rclcpp::Time observation_stamp(0,0,get_clock()->get_clock_type());
@@ -493,6 +531,11 @@ private:
       }
       for (const auto & entry : local_history_) {
         *local_cloud += *entry.cloud;
+        if (ground_ && rclcpp::Time(ground_->header.stamp) == entry.stamp &&
+          (local_history_.back().stamp - entry.stamp).seconds() <= .15)
+        {
+          plane = ground_;
+        }
       }
       global_cloud = global_cloud_;
       if (!local_history_.empty()) {
@@ -522,6 +565,7 @@ private:
       ray_origin = odom_from_sensor.translation();
       ray_start = &ray_origin;
     }
+    const Eigen::Vector4d ground = plane ? ground_in_odom(*plane) : Eigen::Vector4d::Zero();
     BuiltGrid local,global;
     if (!use_pose_graph_cloud_ && global_min_points_per_cell_==min_points_per_cell_ &&
       global_length_x_>=local_length_x_ && global_length_y_>=local_length_y_)
@@ -531,7 +575,7 @@ private:
       // reference remains in map and still follows loop corrections in RViz.
       global=build_grid(*local_cloud,odom_frame_,odom_from_base.translation(),
         global_length_x_,global_length_y_,min_points_per_cell_,stamp,ray_cloud.get(),
-        surface_pub_->get_subscription_count()>0,ray_start);
+        surface_pub_->get_subscription_count()>0,ray_start,ground);
       local.traversability=crop_grid(global.traversability,odom_from_base.translation(),
         local_length_x_,local_length_y_,resolution_);
       local.elevation=crop_grid(global.elevation,odom_from_base.translation(),
@@ -546,7 +590,7 @@ private:
       if(!lookup(map_frame_,odom_frame_,rclcpp::Time(0),map_from_odom))return;
       local=build_grid(*local_cloud,odom_frame_,odom_from_base.translation(),
         local_length_x_,local_length_y_,min_points_per_cell_,stamp,ray_cloud.get(),
-        surface_pub_->get_subscription_count()>0,ray_start);
+        surface_pub_->get_subscription_count()>0,ray_start,ground);
       auto map_cloud=std::make_shared<Cloud>();
       if(global_cloud && !global_cloud->empty())*map_cloud+=*global_cloud;
       auto local_in_map=transform_cloud(*local_cloud,map_from_odom);*map_cloud+=*local_in_map;
@@ -613,6 +657,8 @@ private:
 
   std::mutex mutex_;
   std::deque<TimedCloud> local_history_;
+  geometry_msgs::msg::PoseStamped::ConstSharedPtr ground_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr ground_sub_;
   Cloud::Ptr global_cloud_;
   nav_msgs::msg::OccupancyGrid last_local_map_;
   nav_msgs::msg::OccupancyGrid last_global_map_;

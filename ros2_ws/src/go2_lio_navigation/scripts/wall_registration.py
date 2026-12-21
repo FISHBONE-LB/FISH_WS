@@ -14,6 +14,13 @@ from scipy.ndimage import gaussian_filter
 from scipy.spatial import cKDTree
 
 
+# A sparse side/rear sector can disappear in a short L1 sweep. Accumulate
+# landmarks at one stop, without extending the age of wall witnesses.
+WALL_FRAMES = 32
+LANDMARK_FRAMES = 3 * WALL_FRAMES
+MAX_FRAME_GAP = .4
+
+
 def local_xy(points, pose):
     c, s = math.cos(pose[2]), math.sin(pose[2])
     return (points[:, :2] - pose[:2]) @ np.array([[c, -s], [s, c]])
@@ -104,6 +111,12 @@ def register_walls(old_frames, frames, pose, geometry, since, resolution, sensor
     shift = estimate_shift(old, new, pose)
     if shift is None or not len(geometry):
         return Match((), {})
+    # Only registration may use the wider baseline. The current wall must
+    # still be visible in both halves of the most recent short window.
+    if len(frames) > WALL_FRAMES:
+        new = stable_points(frames[-WALL_FRAMES:])
+    if not len(new):
+        return Match(tuple(shift), {})
     old_tree, new_tree = cKDTree(old[:, :2]), cKDTree(new[:, :2])
     observed = cKDTree(np.concatenate(frames)[:, :2])
     x, y = local_xy(geometry, pose).T
@@ -164,7 +177,7 @@ class WallRegistration:
 
     def __init__(self):
         self.pending = None
-        self.frames = deque(maxlen=32)
+        self.frames = deque(maxlen=LANDMARK_FRAMES)
         self.reset()
 
     def reset(self):
@@ -186,7 +199,7 @@ class WallRegistration:
             if self.job_generation is self.generation and stamp <= self.job_stamp + .75:
                 self.match = future.result()
                 self.valid_until = self.job_stamp + 3.5
-        if self.stamp is not None and not 0 < stamp-self.stamp <= .4:
+        if self.stamp is not None and not 0 < stamp-self.stamp <= MAX_FRAME_GAP:
             self.reset()
         self.stamp = stamp
         if (self.origin is None or math.dist(pose[:2], self.origin[:2]) > .035 or
@@ -197,9 +210,11 @@ class WallRegistration:
             self.reset()
             return
         self.frames.append((stamp, points))
-        if len(self.frames) < self.frames.maxlen or stamp < self.next_run:
+        while self.frames and stamp - self.frames[0][0] > 6.5:
+            self.frames.popleft()
+        if len(self.frames) < WALL_FRAMES or stamp < self.next_run:
             return
-        since = self.frames[0][0]
+        since = self.frames[-WALL_FRAMES][0]
         if not 1.5 <= stamp-since <= 3.:
             return
         batch = tuple(p for _, p in self.frames)
@@ -210,7 +225,12 @@ class WallRegistration:
         if not self.reference or self.pending is not None:
             return
         previous, at, old_batch = self.reference
-        if (stamp-at > 120. or not .32 <= math.dist(pose[:2], previous[:2]) <= 2.
+        # Bound the trip between stops, not the duration of a stationary
+        # observation. After two minutes only an unbroken chain of verified
+        # matches may renew; a missing fit, motion or timeout ends the chain.
+        renewing = self.match.pairs and stamp <= self.valid_until
+        if ((stamp-at > 120. and not renewing) or
+                not .32 <= math.dist(pose[:2], previous[:2]) <= 2.
                 or abs(math.remainder(pose[2]-previous[2], math.tau)) > .80):
             return
         self.job_generation = self.generation
@@ -218,9 +238,12 @@ class WallRegistration:
         self.pending = executor.submit(register_walls, old_batch, batch, pose, geometry(),
                                        since, memory.resolution, sensor, self.stop_start)
 
-    def merged_keys(self, memory, motion):
-        if self.stamp is None or self.stamp > self.valid_until:
+    def merged_keys(self, memory, motion, *, now):
+        # The publication timer continues even when observe() stops entirely.
+        if (self.stamp is None or not -.05 <= now-self.stamp <= MAX_FRAME_GAP or
+                max(now, self.stamp) > self.valid_until):
             return set()
+        evidence_time = max(now, self.stamp)
         # Dynamic labels also persist on past trails. A recent coherent
         # displacement vetoes matching, including a person beside a wall.
         active = {}
@@ -255,7 +278,7 @@ class WallRegistration:
             for other in witnesses:
                 cell = memory.cells.get(other)
                 if (cell is not None and not moving(other) and
-                        0 <= self.stamp-cell[2] <= 1.2 and
+                        cell[2] <= self.stamp and evidence_time-cell[2] <= 1.2 and
                         cell[5] <= old[6]+.04 and cell[6] >= old[5]-.04):
                     hits += 1
                     if hits >= 2:

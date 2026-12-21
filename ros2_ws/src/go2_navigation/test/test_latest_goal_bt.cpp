@@ -724,4 +724,34 @@ TEST(GoalAreaAvailable, RejectsCoveredGoalAndWakesOnlyOnClearance)
   EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::SUCCESS);
   EXPECT_EQ(wake.tickRoot(), BT::NodeStatus::FAILURE);
   EXPECT_EQ(check.tickRoot(), BT::NodeStatus::SUCCESS);
+
+  auto reserve = factory.createTreeFromText(
+    "<root main_tree_to_execute='Main'><BehaviorTree ID='Main'>"
+    "<GoalAreaAvailable goal='{goal}' length='0.30' width='0.175' offset='0.05' "
+    "wait_if_blocked='true' reserve_for='{request}'/></BehaviorTree></root>", board);
+  auto request = goal;
+  request.header.stamp.sec = 1;
+  board->set("request", request);
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::FAILURE);  // Unrelated failure.
+  grid.data[25*51+25] = 100;
+  send();
+  ASSERT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::RUNNING);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::RUNNING);  // Stale is not clear.
+  grid.data[25*51+25] = 0;
+  send();
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::SUCCESS);
+  grid.data[25*51+25] = 100;
+  send();
+  ASSERT_EQ(check.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::RUNNING);
+  std::this_thread::sleep_for(std::chrono::milliseconds(2850));
+  send();
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::FAILURE);
+  request.header.stamp.sec++;
+  board->set("request", request);
+  EXPECT_EQ(reserve.tickRoot(), BT::NodeStatus::RUNNING);
+  reserve.haltTree();
 }
